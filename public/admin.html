@@ -380,8 +380,12 @@
             </select>
           </label>
           <label class="field">
-            <span>Modelo (opcional, vacío usa default)</span>
-            <input id="sAiModel" type="text" placeholder="gemini-2.5-flash">
+            <span>Modelo</span>
+            <div style="display:flex; gap:6px; align-items:center;">
+              <select id="sAiModelSelect" style="flex:1; min-width:0;"></select>
+              <button id="refreshModelsBtn" class="btn btn-ghost btn-sm" type="button" title="Consultar modelos reales disponibles en tu API">🔄</button>
+            </div>
+            <input id="sAiModelCustom" class="hidden" type="text" placeholder="Ej: gemini-3.8-flash o gpt-4o-mini" style="margin-top:6px;">
           </label>
           <label class="field span-2">
             <span>API Key <small id="sAiKeyHint" style="color:var(--brass)"></small></span>
@@ -432,6 +436,6 @@
 
   <div id="toastStack" class="toast-stack" aria-live="polite"></div>
 
-  <script type="module" src="/admin.js?v=6"></script>
+  <script type="module" src="/admin.js?v=7"></script>
 </body>
 </html>

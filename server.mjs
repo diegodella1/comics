@@ -22,7 +22,9 @@ import {
   CANONICAL_TYPES,
   DEFAULT_MODELS,
   enrichComicWithAi,
+  listProviderModels,
   mergeComicMetadata,
+  PROVIDER_MODEL_PRESETS,
   resolveAiConfig,
   testAiProvider,
 } from './lib/ai.mjs';
@@ -149,6 +151,7 @@ function getSafeAiStatus() {
     hasKey: Boolean(cfg.apiKey),
     keyHint: keyTail,
     defaultModels: DEFAULT_MODELS,
+    modelPresets: PROVIDER_MODEL_PRESETS,
     canonicalTypes: CANONICAL_TYPES,
   };
 }
@@ -582,6 +585,18 @@ async function handleRequest(req, res) {
           db.setSetting('ai_api_key', incomingKey);
         }
         return sendJson(res, 200, { ok: true, ai: getSafeAiStatus() });
+      }
+
+      if (pathname === '/api/admin/ai-models' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const saved = resolveAiConfig(db);
+        const incomingKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
+        const apiKey = incomingKey || saved.apiKey;
+        const requested = String(body.provider || saved.provider || 'local').trim().toLowerCase();
+        const resolved = requested === 'auto' ? detectProviderFromKey(apiKey) || saved.provider : requested;
+        const baseUrl = (typeof body.baseUrl === 'string' && body.baseUrl.trim()) ? body.baseUrl.trim() : saved.baseUrl;
+        const result = await listProviderModels({ provider: resolved, apiKey, baseUrl });
+        return sendJson(res, 200, { provider: resolved, ...result });
       }
 
       if (pathname === '/api/admin/ai-test' && method === 'POST') {
@@ -1066,6 +1081,7 @@ server.listen(PORT, LISTEN_HOST, () => {
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, () => {
     processor.shutdown();
+    server.closeAllConnections?.();
     server.close(() => {
       db.close();
       process.exit(0);

@@ -689,13 +689,94 @@ async function processAdminUploadQueue() {
 
 // ---------- SETTINGS ----------
 
+function getSelectedModelValue() {
+  const sel = document.getElementById('sAiModelSelect').value;
+  if (sel === '__custom__') return document.getElementById('sAiModelCustom').value.trim();
+  return sel === '__default__' ? '' : sel;
+}
+
+function populateModelDropdown(provider, selectedModel = '', customModels = null) {
+  const sel = document.getElementById('sAiModelSelect');
+  const customInput = document.getElementById('sAiModelCustom');
+  const effProv = provider === 'auto' ? (state.ai?.activeProvider || 'gemini') : provider;
+  const presets = customModels || state.ai?.modelPresets?.[effProv] || [];
+  const defModel = state.ai?.defaultModels?.[effProv] || '';
+
+  sel.innerHTML = '';
+
+  const defOpt = document.createElement('option');
+  defOpt.value = '__default__';
+  defOpt.textContent = defModel ? `Recomendado (${defModel})` : 'Automático';
+  sel.appendChild(defOpt);
+
+  const seen = new Set();
+  for (const m of presets) {
+    if (!m.id || seen.has(m.id)) continue;
+    seen.add(m.id);
+    const opt = document.createElement('option');
+    opt.value = m.id;
+    opt.textContent = m.label || m.id;
+    sel.appendChild(opt);
+  }
+
+  const customOpt = document.createElement('option');
+  customOpt.value = '__custom__';
+  customOpt.textContent = 'Otro (escribir ID manual)...';
+  sel.appendChild(customOpt);
+
+  const cleanSelected = selectedModel && selectedModel !== 'heuristics+wikipedia' ? selectedModel : '';
+  if (!cleanSelected) {
+    sel.value = '__default__';
+    customInput.classList.add('hidden');
+    customInput.value = '';
+  } else if (seen.has(cleanSelected)) {
+    sel.value = cleanSelected;
+    customInput.classList.add('hidden');
+    customInput.value = '';
+  } else {
+    sel.value = '__custom__';
+    customInput.classList.remove('hidden');
+    customInput.value = cleanSelected;
+  }
+}
+
+async function fetchLiveModelsForSettings() {
+  const btn = document.getElementById('refreshModelsBtn');
+  const prov = document.getElementById('sAiProvider').value;
+  btn.disabled = true;
+  btn.textContent = '…';
+  try {
+    const res = await api('/api/admin/ai-models', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        provider: prov,
+        apiKey: document.getElementById('sAiKey').value.trim(),
+        baseUrl: document.getElementById('sAiBaseUrl').value.trim(),
+      }),
+    });
+    const currentVal = getSelectedModelValue();
+    populateModelDropdown(res.provider || prov, currentVal, res.models);
+    if (res.source === 'live') {
+      toast(`${res.models.length} modelos cargados en vivo desde ${res.provider}`, 'success');
+    } else if (res.error) {
+      toast(`Usando lista sugerida (${res.error})`, 'info');
+    } else {
+      toast('Lista de modelos sugeridos actualizada');
+    }
+  } catch (err) {
+    toast(err.message, 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '🔄';
+  }
+}
+
 function openSettingsModal() {
   const ai = state.ai || {};
   const prov = ai.provider || 'auto';
   document.getElementById('sAiProvider').value = prov;
-  const modelInput = document.getElementById('sAiModel');
-  modelInput.value = ai.model && ai.model !== 'heuristics+wikipedia' ? ai.model : '';
-  modelInput.placeholder = ai.defaultModels?.[prov] || ai.activeModel || 'Automático (recomendado)';
+  populateModelDropdown(prov, ai.model || '');
   document.getElementById('sAiBaseUrl').value = ai.baseUrl || '';
   document.getElementById('sAiKey').value = '';
   document.getElementById('sAiKeyHint').textContent = ai.hasKey ? `(guardada ${ai.keyHint || 'OK'})` : '(sin clave guardada)';
@@ -915,11 +996,17 @@ function bindEvents() {
 
   // AI settings
   document.getElementById('sAiProvider').addEventListener('change', (e) => {
-    const modelInput = document.getElementById('sAiModel');
-    const def = state.ai?.defaultModels?.[e.target.value];
-    modelInput.value = '';
-    modelInput.placeholder = def || 'Automático (recomendado)';
+    populateModelDropdown(e.target.value, '');
   });
+
+  document.getElementById('sAiModelSelect').addEventListener('change', (e) => {
+    const customInput = document.getElementById('sAiModelCustom');
+    const isCustom = e.target.value === '__custom__';
+    customInput.classList.toggle('hidden', !isCustom);
+    if (isCustom) customInput.focus();
+  });
+
+  document.getElementById('refreshModelsBtn').addEventListener('click', fetchLiveModelsForSettings);
 
   document.getElementById('aiSettingsForm').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -929,13 +1016,14 @@ function bindEvents() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           provider: document.getElementById('sAiProvider').value,
-          model: document.getElementById('sAiModel').value.trim(),
+          model: getSelectedModelValue(),
           apiKey: document.getElementById('sAiKey').value.trim(),
           baseUrl: document.getElementById('sAiBaseUrl').value.trim(),
         }),
       });
       state.ai = res.ai;
       syncAiPill();
+      populateModelDropdown(state.ai.provider || 'auto', state.ai.model || '');
       document.getElementById('sAiKey').value = '';
       document.getElementById('sAiKeyHint').textContent = state.ai.hasKey ? `(guardada ${state.ai.keyHint || 'OK'})` : '(sin clave guardada)';
       toast('Configuración de IA guardada', 'success');
@@ -973,7 +1061,7 @@ function bindEvents() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           provider: document.getElementById('sAiProvider').value,
-          model: document.getElementById('sAiModel').value.trim(),
+          model: getSelectedModelValue(),
           apiKey: document.getElementById('sAiKey').value.trim(),
           baseUrl: document.getElementById('sAiBaseUrl').value.trim(),
         }),
