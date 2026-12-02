@@ -116,13 +116,35 @@ function getAdminSession(req) {
   return db.getSession(hashToken(rawToken));
 }
 
+function detectProviderFromKey(apiKey) {
+  const k = String(apiKey || '').trim();
+  if (!k) return null;
+  if (k.startsWith('AIza')) return 'gemini';
+  if (k.startsWith('sk-ant-')) return 'anthropic';
+  if (k.startsWith('sk-or-')) return 'openrouter';
+  if (k.startsWith('gsk_')) return 'groq';
+  if (k.startsWith('sk-')) return 'openai';
+  return null;
+}
+
+function sanitizeModelForProvider(model, provider) {
+  const m = String(model || '').trim();
+  if (!m || m === 'heuristics+wikipedia') return DEFAULT_MODELS[provider] || '';
+  if (provider === 'openai' && (/^(gemini|claude)/i.test(m) || m.includes('/'))) return DEFAULT_MODELS.openai;
+  if (provider === 'gemini' && /^(gpt-|o[134]-|claude)/i.test(m)) return DEFAULT_MODELS.gemini;
+  if (provider === 'anthropic' && /^(gpt-|gemini)/i.test(m)) return DEFAULT_MODELS.anthropic;
+  return m;
+}
+
 function getSafeAiStatus() {
   const cfg = resolveAiConfig(db);
   const keyTail = cfg.apiKey && cfg.apiKey.length >= 4 ? `••••${cfg.apiKey.slice(-4)}` : '';
+  const explicitModel = db.getSetting('ai_model', '').trim();
   return {
     provider: db.getSetting('ai_provider', 'auto') || 'auto',
     activeProvider: cfg.provider,
-    model: db.getSetting('ai_model', '') || cfg.model || '',
+    model: explicitModel === 'heuristics+wikipedia' ? '' : explicitModel,
+    activeModel: cfg.model || '',
     baseUrl: db.getSetting('ai_base_url', '') || cfg.baseUrl || '',
     hasKey: Boolean(cfg.apiKey),
     keyHint: keyTail,
@@ -540,17 +562,24 @@ async function handleRequest(req, res) {
       if (pathname === '/api/admin/ai-settings' && method === 'PUT') {
         const body = await readJsonBody(req);
         const allowedProviders = new Set(['auto', 'gemini', 'openai', 'anthropic', 'openrouter', 'groq', 'openai_compatible', 'local']);
-        const provider = String(body.provider || 'auto').trim().toLowerCase();
+        let provider = String(body.provider || 'auto').trim().toLowerCase();
         if (!allowedProviders.has(provider)) {
           return sendError(res, 400, 'Proveedor de IA inválido.');
         }
+        const incomingKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
+        if (provider === 'auto' && incomingKey) {
+          provider = detectProviderFromKey(incomingKey) || 'openai';
+        }
         db.setSetting('ai_provider', provider);
-        if (body.model !== undefined) db.setSetting('ai_model', String(body.model || '').trim().slice(0, 140));
+        if (body.model !== undefined) {
+          const rawModel = String(body.model || '').trim().slice(0, 140);
+          db.setSetting('ai_model', rawModel === 'heuristics+wikipedia' ? '' : rawModel);
+        }
         if (body.baseUrl !== undefined) db.setSetting('ai_base_url', String(body.baseUrl || '').trim().slice(0, 300));
         if (body.clearKey) {
           db.deleteSetting('ai_api_key');
-        } else if (typeof body.apiKey === 'string' && body.apiKey.trim()) {
-          db.setSetting('ai_api_key', body.apiKey.trim());
+        } else if (incomingKey) {
+          db.setSetting('ai_api_key', incomingKey);
         }
         return sendJson(res, 200, { ok: true, ai: getSafeAiStatus() });
       }
@@ -558,12 +587,18 @@ async function handleRequest(req, res) {
       if (pathname === '/api/admin/ai-test' && method === 'POST') {
         const body = await readJsonBody(req);
         const saved = resolveAiConfig(db);
-        const provider = String(body.provider || saved.provider || 'local').trim().toLowerCase();
-        const resolvedProvider = provider === 'auto' ? saved.provider : provider;
+        const incomingKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
+        const apiKey = incomingKey || saved.apiKey;
+        const requestedProvider = String(body.provider || saved.provider || 'local').trim().toLowerCase();
+        const resolvedProvider =
+          requestedProvider === 'auto'
+            ? detectProviderFromKey(apiKey) || saved.provider
+            : requestedProvider;
+        const rawModel = typeof body.model === 'string' ? body.model.trim() : '';
         const cfg = {
           provider: resolvedProvider,
-          apiKey: (typeof body.apiKey === 'string' && body.apiKey.trim()) ? body.apiKey.trim() : saved.apiKey,
-          model: (typeof body.model === 'string' && body.model.trim()) ? body.model.trim() : (DEFAULT_MODELS[resolvedProvider] || saved.model),
+          apiKey,
+          model: sanitizeModelForProvider(rawModel || saved.model, resolvedProvider),
           baseUrl: (typeof body.baseUrl === 'string' && body.baseUrl.trim()) ? body.baseUrl.trim() : saved.baseUrl,
         };
         const result = await testAiProvider(cfg);

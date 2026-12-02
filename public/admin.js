@@ -664,8 +664,11 @@ async function processAdminUploadQueue() {
 
 function openSettingsModal() {
   const ai = state.ai || {};
-  document.getElementById('sAiProvider').value = ai.provider || 'auto';
-  document.getElementById('sAiModel').value = ai.model || '';
+  const prov = ai.provider || 'auto';
+  document.getElementById('sAiProvider').value = prov;
+  const modelInput = document.getElementById('sAiModel');
+  modelInput.value = ai.model && ai.model !== 'heuristics+wikipedia' ? ai.model : '';
+  modelInput.placeholder = ai.defaultModels?.[prov] || ai.activeModel || 'Automático (recomendado)';
   document.getElementById('sAiBaseUrl').value = ai.baseUrl || '';
   document.getElementById('sAiKey').value = '';
   document.getElementById('sAiKeyHint').textContent = ai.hasKey ? `(guardada ${ai.keyHint || 'OK'})` : '(sin clave guardada)';
@@ -883,8 +886,10 @@ function bindEvents() {
 
   // AI settings
   document.getElementById('sAiProvider').addEventListener('change', (e) => {
+    const modelInput = document.getElementById('sAiModel');
     const def = state.ai?.defaultModels?.[e.target.value];
-    if (def) document.getElementById('sAiModel').placeholder = def;
+    modelInput.value = '';
+    modelInput.placeholder = def || 'Automático (recomendado)';
   });
 
   document.getElementById('aiSettingsForm').addEventListener('submit', async (e) => {
