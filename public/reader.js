@@ -3,45 +3,73 @@
  * - Mode 1 ('curl'): 60/120fps 3D physical page-turn with reusable DOM, rAF-batched live drag,
  *   synchronized shadows/sheen, translucent printed reverse, and interruptible turns.
  * - Mode 2 ('slide'): Ultra-fast 1:1 horizontal swipe carousel with inertia (zero 3D overhead).
- * - Mode 3 ('scroll'): Virtualized continuous vertical paper roll with memory recycling,
- *   accurate aspect-ratio placeholders, tablet/desktop momentum scroll, and keyboard navigation.
+ * - Mode 3 ('scroll'): Virtualized continuous vertical paper roll with shimmer placeholders,
+ *   memory recycling, accurate aspect-ratio placeholders, and keyboard navigation.
  * - Mode 4 ('spread'): Open two-page trade paperback spread with reusable DOM and spine crease.
- * - Features: LRU pre-decoded image cache (img.decode), staged priority prefetch, debounced slider,
- *   responsive width buckets, vertical scroll in fit-width/original, and safe tablet pointer handling.
+ * - UX Craft: 3 reading atmospheres (Obsidiana / Estudio / Papel Prensa), page-error retry card,
+ *   end-of-issue next-episode transition card, mobile options popover, live slider preview bubble,
+ *   ephemeral HUD feedback pill, one-time gesture guide, and timestamped reading progress.
  */
 
-import { haptic } from './offline.js?v=4';
+import { haptic } from './offline.js?v=5';
 
 const PROGRESS_KEY = 'comics_reader_progress_v1';
 const MODE_KEY = 'comics_reader_mode_v1';
+const THEME_KEY = 'comics_reader_theme_v1';
+const HINT_KEY = 'comics_reader_hint_v1';
 const VALID_MODES = ['curl', 'slide', 'scroll', 'spread'];
+const VALID_THEMES = ['obsidian', 'studio', 'paper'];
+const THEME_LABELS = { obsidian: 'Obsidiana', studio: 'Estudio', paper: 'Papel Prensa' };
 const IMAGE_CACHE_LIMIT = 10;
 
-function loadProgressMap() {
+export function getReadingProgressMap() {
   try {
-    return JSON.parse(localStorage.getItem(PROGRESS_KEY) || '{}') || {};
+    const raw = JSON.parse(localStorage.getItem(PROGRESS_KEY) || '{}') || {};
+    const out = {};
+    for (const [id, val] of Object.entries(raw)) {
+      if (typeof val === 'number') {
+        out[id] = { page: val, total: 0, updatedAt: 0 };
+      } else if (val && typeof val === 'object' && typeof val.page === 'number') {
+        out[id] = {
+          page: val.page,
+          total: Number(val.total || 0),
+          updatedAt: Number(val.updatedAt || 0),
+        };
+      }
+    }
+    return out;
   } catch {
     return {};
   }
 }
 
+export function getComicProgress(comicId) {
+  return getReadingProgressMap()[comicId] || null;
+}
+
 let progressSaveTimer = null;
-function saveProgressDebounced(comicId, pageIndex) {
+function saveProgressDebounced(comicId, pageIndex, totalPages, onSaved) {
   clearTimeout(progressSaveTimer);
   progressSaveTimer = setTimeout(() => {
     try {
-      const map = loadProgressMap();
-      map[comicId] = pageIndex;
+      const map = getReadingProgressMap();
+      map[comicId] = { page: pageIndex, total: totalPages, updatedAt: Date.now() };
       localStorage.setItem(PROGRESS_KEY, JSON.stringify(map));
+      onSaved?.(comicId, map[comicId]);
     } catch {
       // storage disabled
     }
-  }, 260);
+  }, 240);
 }
 
 export class ComicReader {
-  constructor({ offlineManager } = {}) {
+  constructor({ offlineManager, getNextComic, onOpen, onClose, onProgressChange } = {}) {
     this.offlineManager = offlineManager;
+    this.getNextComic = getNextComic;
+    this.onOpen = onOpen;
+    this.onClose = onClose;
+    this.onProgressChange = onProgressChange;
+
     this.overlay = document.getElementById('readerOverlay');
     this.canvas = document.getElementById('readerCanvas');
     this.stage = document.getElementById('readerStage');
@@ -50,6 +78,7 @@ export class ComicReader {
     this.titleEl = document.getElementById('readerTitle');
     this.subEl = document.getElementById('readerSub');
     this.slider = document.getElementById('readerSlider');
+    this.sliderBubble = document.getElementById('readerSliderBubble');
     this.counter = document.getElementById('readerPageCounter');
     this.downloadBtn = document.getElementById('readerDownloadBtn');
     this.offlineBtn = document.getElementById('readerOfflineBtn');
@@ -57,38 +86,48 @@ export class ComicReader {
     this.modeBtn = document.getElementById('readerModeBtn');
     this.dirBtn = document.getElementById('readerDirBtn');
     this.fitBtn = document.getElementById('readerFitBtn');
+    this.themeBtn = document.getElementById('readerThemeBtn');
     this.zoomLabel = document.getElementById('readerZoomLabel');
+
+    // Mobile popover elements
+    this.moreBtn = document.getElementById('readerMoreBtn');
+    this.moreMenu = document.getElementById('readerMoreMenu');
+
+    // UX overlay cards
+    this.hudPill = document.getElementById('readerHudPill');
+    this.gestureHint = document.getElementById('readerGestureHint');
+    this.errorCard = document.getElementById('readerErrorCard');
+    this.endCard = document.getElementById('readerEndCard');
 
     this.comic = null;
     this.pageIndex = 0;
     const savedMode = localStorage.getItem(MODE_KEY) || 'curl';
     this.readMode = VALID_MODES.includes(savedMode) ? savedMode : 'curl';
+    const savedTheme = localStorage.getItem(THEME_KEY) || 'obsidian';
+    this.theme = VALID_THEMES.includes(savedTheme) ? savedTheme : 'obsidian';
     this.rtl = false;
-    this.fitMode = 'height'; // 'height' | 'width' | 'original'
+    this.fitMode = 'height';
     this.zoom = 100;
     this.panX = 0;
     this.panY = 0;
 
-    // LRU decoded image cache: key -> { img, url, ready, promise }
     this.imgCache = new Map();
     this.prefetchToken = 0;
     this.sliderTimer = null;
+    this.sliderBubbleTimer = null;
+    this.hudPillTimer = null;
+    this.hintTimer = null;
 
-    // Turn animation state (interruptible)
     this.isTurning = false;
     this.finishTurnNow = null;
     this.curlNodes = null;
     this.slideNodes = null;
     this.spreadNodes = null;
 
-    // Scroll mode virtualization state
     this.scrollObserver = null;
     this.scrollPageNodes = [];
     this.ignoreScrollSync = false;
-    this.scrollRaf = null;
-    this.scrollResizeHandler = null;
 
-    // Interactive gesture state
     this.drag = null;
     this.dragRaf = null;
     this.lastTapTime = 0;
@@ -96,15 +135,96 @@ export class ComicReader {
     this.pinchStartDist = null;
     this.pinchStartZoom = 100;
     this.pinchRaf = null;
+    this._nextComicRef = null;
 
-    // Ensure canvas can receive keyboard scroll focus on desktop
     this.canvas.setAttribute('tabindex', '-1');
-
+    this._applyTheme();
     this._bindEvents();
   }
 
   isOpen() {
     return !this.overlay.classList.contains('hidden');
+  }
+
+  _flashHudPill(text) {
+    if (!this.hudPill) return;
+    clearTimeout(this.hudPillTimer);
+    this.hudPill.textContent = text;
+    this.hudPill.classList.remove('hidden');
+    this.hudPillTimer = setTimeout(() => {
+      this.hudPill.classList.add('hidden');
+    }, 900);
+  }
+
+  _applyTheme() {
+    this.overlay.classList.remove('theme-obsidian', 'theme-studio', 'theme-paper');
+    this.overlay.classList.add(`theme-${this.theme}`);
+    const label = THEME_LABELS[this.theme] || 'Obsidiana';
+    if (this.themeBtn) this.themeBtn.textContent = label;
+    const rmTheme = document.getElementById('rmThemeVal');
+    if (rmTheme) rmTheme.textContent = label;
+  }
+
+  cycleTheme() {
+    this.theme = VALID_THEMES[(VALID_THEMES.indexOf(this.theme) + 1) % VALID_THEMES.length];
+    localStorage.setItem(THEME_KEY, this.theme);
+    this._applyTheme();
+    haptic(6);
+    this._flashHudPill(`Fondo: ${THEME_LABELS[this.theme]}`);
+  }
+
+  _closeMoreMenu() {
+    if (!this.moreMenu) return;
+    this.moreMenu.classList.add('hidden');
+    this.moreBtn?.setAttribute('aria-expanded', 'false');
+  }
+
+  _hideOverlayCards() {
+    this.errorCard?.classList.add('hidden');
+    this.endCard?.classList.add('hidden');
+  }
+
+  _showErrorCard(pageIdx) {
+    if (!this.errorCard) return;
+    this.spinner.classList.add('hidden');
+    document.getElementById('readerErrorTitle').textContent = `No se pudo cargar la página ${pageIdx + 1}`;
+    this.errorCard.classList.remove('hidden');
+  }
+
+  _showEndCard() {
+    if (!this.comic || !this.endCard) return;
+    this._closeMoreMenu();
+    this.errorCard?.classList.add('hidden');
+    this.overlay.classList.remove('hud-hidden');
+
+    document.getElementById('readerEndTitle').textContent = `Terminaste "${this.comic.title}"`;
+    document.getElementById('readerEndSub').textContent = `${this.comic.pageCount} páginas leídas · ${this.comic.series || this.comic.format}`;
+
+    const nextComic = this.getNextComic ? this.getNextComic(this.comic) : null;
+    this._nextComicRef = nextComic || null;
+    const prevWrap = document.getElementById('readerNextPreview');
+    const openNextBtn = document.getElementById('readerOpenNextBtn');
+
+    if (nextComic) {
+      document.getElementById('readerNextCover').src = nextComic.coverUrl;
+      document.getElementById('readerNextCover').alt = nextComic.title;
+      document.getElementById('readerNextTitle').textContent = nextComic.title;
+      document.getElementById('readerNextMeta').textContent = [
+        nextComic.volume ? `Vol. ${nextComic.volume}` : '',
+        nextComic.issueNumber ? `#${nextComic.issueNumber}` : '',
+        `${nextComic.pageCount} págs`,
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      prevWrap.classList.remove('hidden');
+      openNextBtn.classList.remove('hidden');
+    } else {
+      prevWrap.classList.add('hidden');
+      openNextBtn.classList.add('hidden');
+    }
+
+    haptic(12);
+    this.endCard.classList.remove('hidden');
   }
 
   _targetWidthBucket() {
@@ -115,11 +235,13 @@ export class ComicReader {
     return 1800;
   }
 
-  _pageUrl(index, { priority = 'high', width = null } = {}) {
+  _pageUrl(index, { priority = 'high', width = null, bust = false } = {}) {
     const w = width || this._targetWidthBucket();
     const base = `/api/comics/${encodeURIComponent(this.comic.id)}/pages/${index}`;
-    const qs = priority === 'low' ? `?w=${w}&priority=low` : `?w=${w}`;
-    return `${base}${qs}`;
+    const params = [`w=${w}`];
+    if (priority === 'low') params.push('priority=low');
+    if (bust) params.push(`r=${Date.now()}`);
+    return `${base}?${params.join('&')}`;
   }
 
   _cacheKey(index, width = null) {
@@ -127,19 +249,21 @@ export class ComicReader {
     return `${this.comic?.id || ''}:${w}:${index}`;
   }
 
-  _loadPageImage(index, { priority = 'high' } = {}) {
+  _loadPageImage(index, { priority = 'high', forceReload = false } = {}) {
     if (!this.comic || index < 0 || index >= this.comic.pageCount) return null;
     const width = this._targetWidthBucket();
     const key = this._cacheKey(index, width);
+    if (forceReload) {
+      this.imgCache.delete(key);
+    }
     const existing = this.imgCache.get(key);
-    if (existing) {
-      // Refresh LRU position
+    if (existing && !existing.error) {
       this.imgCache.delete(key);
       this.imgCache.set(key, existing);
       return existing;
     }
 
-    const url = this._pageUrl(index, { priority, width });
+    const url = this._pageUrl(index, { priority, width, bust: forceReload });
     const img = new Image();
     img.decoding = 'async';
     try {
@@ -184,7 +308,7 @@ export class ComicReader {
   _getCachedEntry(index) {
     const key = this._cacheKey(index);
     const e = this.imgCache.get(key);
-    return e && e.ready ? e : null;
+    return e && e.ready && !e.error ? e : null;
   }
 
   _preloadAround(idx) {
@@ -193,13 +317,11 @@ export class ComicReader {
     const token = ++this.prefetchToken;
     const comicId = this.comic.id;
 
-    // Staged prefetch: wait until current page is ready before saturating bandwidth/CBR worker
     const current = this._loadPageImage(idx, { priority: 'high' });
     const runPrefetch = async () => {
       if (current && !current.ready) await current.promise;
       if (token !== this.prefetchToken || !this.comic || this.comic.id !== comicId) return;
 
-      // Priority order: next page first, then +2, -1, +3
       const order = [idx + 1, idx + 2, idx - 1, idx + 3];
       for (const p of order) {
         if (token !== this.prefetchToken || !this.comic || this.comic.id !== comicId) return;
@@ -213,8 +335,9 @@ export class ComicReader {
     runPrefetch().catch(() => {});
   }
 
-  open(comic, startPage = null) {
+  open(comic, startPage = null, { fromHistory = false } = {}) {
     if (!comic || !comic.pageCount) return;
+    const wasOpen = this.isOpen();
     this.comic = comic;
     this.rtl = comic.readingDirection === 'rtl';
     this.zoom = 100;
@@ -222,10 +345,13 @@ export class ComicReader {
     this.panY = 0;
     this.imgCache.clear();
     this.prefetchToken++;
+    this._hideOverlayCards();
+    this._closeMoreMenu();
     this.overlay.classList.remove('hud-hidden');
+    this.overlay.style.setProperty('--reader-accent', comic.dominantColor || '#e8412f');
 
-    const saved = loadProgressMap()[comic.id];
-    const initial = startPage !== null ? startPage : typeof saved === 'number' ? saved : 0;
+    const saved = getComicProgress(comic.id);
+    const initial = startPage !== null ? startPage : saved ? saved.page : 0;
     this.pageIndex = Math.max(0, Math.min(comic.pageCount - 1, initial));
 
     this.titleEl.textContent = comic.title;
@@ -236,8 +362,15 @@ export class ComicReader {
     subParts.push(comic.format);
     this.subEl.textContent = subParts.join(' · ');
 
-    this.downloadBtn.href = `/api/comics/${encodeURIComponent(comic.id)}/download`;
+    const dlUrl = `/api/comics/${encodeURIComponent(comic.id)}/download`;
+    this.downloadBtn.href = dlUrl;
     this.downloadBtn.setAttribute('download', comic.originalFilename || 'comic');
+    const rmDl = document.getElementById('rmDownloadBtn');
+    if (rmDl) {
+      rmDl.href = dlUrl;
+      rmDl.setAttribute('download', comic.originalFilename || 'comic');
+    }
+
     this.slider.min = '1';
     this.slider.max = String(comic.pageCount);
 
@@ -246,22 +379,34 @@ export class ComicReader {
     document.body.classList.add('reader-open');
     this.overlay.classList.remove('hidden');
     this.renderCurrentMode();
-    // Focus canvas for desktop keyboard vertical scrolling
+
+    // Show subtle 1-time tap-zone onboarding in page-turn modes
+    if (this.readMode !== 'scroll' && !localStorage.getItem(HINT_KEY) && this.gestureHint) {
+      localStorage.setItem(HINT_KEY, '1');
+      this.gestureHint.classList.remove('hidden');
+      clearTimeout(this.hintTimer);
+      this.hintTimer = setTimeout(() => this.gestureHint.classList.add('hidden'), 3200);
+    }
+
+    if (!wasOpen) {
+      this.onOpen?.(comic, { fromHistory });
+    }
     requestAnimationFrame(() => this.canvas.focus({ preventScroll: true }));
   }
 
-  close() {
+  close({ fromHistory = false } = {}) {
     if (!this.isOpen()) return;
     clearTimeout(this.sliderTimer);
     clearTimeout(this.pendingTapTimer);
+    clearTimeout(this.hintTimer);
     this.prefetchToken++;
-    if (this.finishTurnNow) {
-      this.finishTurnNow(false);
-    }
+    if (this.finishTurnNow) this.finishTurnNow(false);
     if (document.fullscreenElement) {
       document.exitFullscreen?.().catch(() => {});
     }
     this._cleanupScrollMode();
+    this._hideOverlayCards();
+    this._closeMoreMenu();
     this.overlay.classList.add('hidden');
     document.body.classList.remove('reader-open');
     this.stage.innerHTML = '';
@@ -269,26 +414,29 @@ export class ComicReader {
     this.slideNodes = null;
     this.spreadNodes = null;
     this.imgCache.clear();
+    const closedComic = this.comic;
     this.comic = null;
+    this.onClose?.(closedComic, { fromHistory });
   }
 
   syncOfflineButton() {
-    if (!this.comic || !this.offlineBtn || !this.offlineManager) return;
+    if (!this.comic || !this.offlineManager) return;
     const id = this.comic.id;
     const saved = this.offlineManager.isSaved(id);
     const prog = this.offlineManager.getProgress(id);
 
-    this.offlineBtn.classList.toggle('active', saved);
-    if (prog) {
-      this.offlineBtn.textContent = `${prog.pct}%`;
-      this.offlineBtn.title = `Descargando en segundo plano (${prog.done}/${prog.total})`;
-    } else if (saved) {
-      this.offlineBtn.textContent = '✓ Offline';
-      this.offlineBtn.title = 'Guardado en este dispositivo para leer sin conexión';
-    } else {
-      this.offlineBtn.textContent = 'Offline';
-      this.offlineBtn.title = 'Descargar en segundo plano para leer sin conexión';
+    const text = prog ? `${prog.pct}%` : saved ? '✓ Offline' : 'Offline';
+    if (this.offlineBtn) {
+      this.offlineBtn.classList.toggle('active', saved);
+      this.offlineBtn.textContent = text;
+      this.offlineBtn.title = prog
+        ? `Descargando (${prog.done}/${prog.total})`
+        : saved
+          ? 'Guardado offline (tocá para quitar)'
+          : 'Descargar para leer sin conexión';
     }
+    const rmOff = document.getElementById('rmOfflineVal');
+    if (rmOff) rmOff.textContent = prog ? `${prog.pct}%` : saved ? '✓ Guardado' : 'Guardar';
   }
 
   _syncButtons() {
@@ -296,11 +444,19 @@ export class ComicReader {
     this.modeBtn.textContent = modeLabels[this.readMode] || 'Hoja 3D';
     this.modeBtn.classList.toggle('active', this.readMode === 'curl' || this.readMode === 'slide');
 
-    this.dirBtn.textContent = this.rtl ? 'Manga RTL' : 'LTR';
-    this.dirBtn.classList.toggle('active', this.rtl);
+    const dirLabel = this.rtl ? 'Manga RTL' : 'LTR';
+    if (this.dirBtn) {
+      this.dirBtn.textContent = dirLabel;
+      this.dirBtn.classList.toggle('active', this.rtl);
+    }
+    const rmDir = document.getElementById('rmDirVal');
+    if (rmDir) rmDir.textContent = dirLabel;
 
     const fitNames = { height: 'Alto', width: 'Ancho', original: 'Original' };
-    this.fitBtn.textContent = fitNames[this.fitMode];
+    if (this.fitBtn) this.fitBtn.textContent = fitNames[this.fitMode];
+    const rmFit = document.getElementById('rmFitVal');
+    if (rmFit) rmFit.textContent = fitNames[this.fitMode];
+
     this.zoomLabel.textContent = `${Math.round(this.zoom)}%`;
   }
 
@@ -312,6 +468,8 @@ export class ComicReader {
     this.panY = 0;
     haptic(8);
     this._syncButtons();
+    const names = { curl: 'Hoja 3D', slide: 'Deslizar', scroll: 'Scroll continuo', spread: 'Pliego doble' };
+    this._flashHudPill(`Modo: ${names[this.readMode]}`);
     this.renderCurrentMode();
   }
 
@@ -319,6 +477,7 @@ export class ComicReader {
     this.rtl = !this.rtl;
     haptic(6);
     this._syncButtons();
+    this._flashHudPill(this.rtl ? 'Lectura: Manga (Der → Izq)' : 'Lectura: Occidental (Izq → Der)');
     if (this.readMode !== 'scroll') this.renderCurrentMode();
   }
 
@@ -329,8 +488,9 @@ export class ComicReader {
     this.panX = 0;
     this.panY = 0;
     this._syncButtons();
+    const labels = { height: 'Ajustar al alto', width: 'Ajustar al ancho', original: 'Tamaño original' };
+    this._flashHudPill(labels[this.fitMode]);
     this._applyZoomAndFit();
-    // Refresh image resolution if switching to original
     if (this.fitMode === 'original' && this.readMode !== 'scroll') {
       this.renderCurrentMode();
     }
@@ -347,6 +507,7 @@ export class ComicReader {
     this._clampPan();
     this._syncButtons();
     this._applyZoomAndFit();
+    this._flashHudPill(`Zoom ${Math.round(this.zoom)}%`);
     if (this._targetWidthBucket() !== prevBucket && this.readMode !== 'scroll') {
       this._preloadAround(this.pageIndex);
     }
@@ -361,8 +522,8 @@ export class ComicReader {
     const cw = this.canvas.clientWidth || window.innerWidth;
     const ch = this.canvas.clientHeight || window.innerHeight;
     const scale = this.zoom / 100;
-    const maxX = Math.max(80, ((scale - 1) * cw) * 0.55);
-    const maxY = Math.max(80, ((scale - 1) * ch) * 0.55);
+    const maxX = Math.max(80, (scale - 1) * cw * 0.55);
+    const maxY = Math.max(80, (scale - 1) * ch * 0.55);
     this.panX = Math.max(-maxX, Math.min(maxX, this.panX));
     this.panY = Math.max(-maxY, Math.min(maxY, this.panY));
   }
@@ -395,61 +556,80 @@ export class ComicReader {
       this.scrollObserver.disconnect();
       this.scrollObserver = null;
     }
-    if (this.scrollRaf) {
-      cancelAnimationFrame(this.scrollRaf);
-      this.scrollRaf = null;
-    }
     this.scrollPageNodes = [];
   }
 
   _updateCounter(text) {
     this.slider.value = String(this.pageIndex + 1);
     this.counter.textContent = text || `${this.pageIndex + 1} / ${this.comic.pageCount}`;
-    saveProgressDebounced(this.comic.id, this.pageIndex);
+    saveProgressDebounced(this.comic.id, this.pageIndex, this.comic.pageCount, (id, prog) => {
+      this.onProgressChange?.(id, prog);
+    });
   }
 
-  _assignImage(imgEl, pageIdx, { showSpinner = false, priority = 'high' } = {}) {
+  _assignImage(imgEl, pageIdx, { showSpinner = false, priority = 'high', forceReload = false } = {}) {
     if (!this.comic || pageIdx < 0 || pageIdx >= this.comic.pageCount) {
       imgEl.removeAttribute('src');
       imgEl.style.visibility = 'hidden';
       return;
     }
     imgEl.style.visibility = '';
-    const url = this._pageUrl(pageIdx, { priority });
-    const cached = this._getCachedEntry(pageIdx);
+    const cached = forceReload ? null : this._getCachedEntry(pageIdx);
     const cid = this.comic.id;
 
-    if (cached && cached.url === url) {
-      if (imgEl.getAttribute('src') !== url) {
-        imgEl.src = url;
+    if (cached) {
+      if (imgEl.getAttribute('src') !== cached.url) imgEl.src = cached.url;
+      if (showSpinner) {
+        this.spinner.classList.add('hidden');
+        this.errorCard?.classList.add('hidden');
       }
-      if (showSpinner) this.spinner.classList.add('hidden');
       return;
     }
 
-    const entry = this._loadPageImage(pageIdx, { priority });
+    const entry = this._loadPageImage(pageIdx, { priority, forceReload });
     if (showSpinner) {
+      this.errorCard?.classList.add('hidden');
       this.spinner.classList.remove('hidden');
     }
-    if (imgEl.getAttribute('src') !== url) {
-      imgEl.src = url;
+    if (entry && imgEl.getAttribute('src') !== entry.url) {
+      imgEl.src = entry.url;
     }
     if (showSpinner && entry) {
-      entry.promise.then(() => {
+      entry.promise.then((res) => {
         if (!this.comic || this.comic.id !== cid) return;
         if (this.pageIndex === pageIdx) {
           this.spinner.classList.add('hidden');
+          if (res.error) {
+            this._showErrorCard(pageIdx);
+          } else {
+            this.errorCard?.classList.add('hidden');
+          }
         }
       });
     }
   }
 
+  retryCurrentPage() {
+    if (!this.comic) return;
+    this.errorCard?.classList.add('hidden');
+    this.imgCache.delete(this._cacheKey(this.pageIndex));
+    if (this.readMode === 'curl' && this.curlNodes) {
+      this._assignImage(this.curlNodes.frontImg, this.pageIndex, { showSpinner: true, priority: 'high', forceReload: true });
+      this._assignImage(this.curlNodes.backMirror, this.pageIndex, { showSpinner: false, priority: 'high' });
+    } else if (this.readMode === 'slide' && this.slideNodes) {
+      this._assignImage(this.slideNodes.center.img, this.pageIndex, { showSpinner: true, priority: 'high', forceReload: true });
+    } else if (this.readMode === 'spread') {
+      this._renderSpreadMode(true);
+    } else {
+      this.renderCurrentMode();
+    }
+  }
+
   renderCurrentMode() {
     if (!this.comic) return;
-    if (this.finishTurnNow) {
-      this.finishTurnNow(false);
-    }
+    if (this.finishTurnNow) this.finishTurnNow(false);
     this._cleanupScrollMode();
+    this._hideOverlayCards();
     this.isTurning = false;
     this.curlNodes = null;
     this.slideNodes = null;
@@ -467,7 +647,7 @@ export class ComicReader {
     }
   }
 
-  // ==================== MODE 1: SMOOTH 3D PAGE CURL (REUSABLE DOM) ====================
+  // ==================== MODE 1: SMOOTH 3D PAGE CURL ====================
 
   _ensureCurlStage() {
     if (this.curlNodes && this.stage.contains(this.curlNodes.book)) {
@@ -521,9 +701,9 @@ export class ComicReader {
   _syncCurlState() {
     const total = this.comic.pageCount;
     const nodes = this._ensureCurlStage();
+    this._hideOverlayCards();
     this._updateCounter(`${this.pageIndex + 1} / ${total}`);
 
-    // Reset transforms instantly without flicker
     nodes.top.style.transition = 'none';
     nodes.top.style.transform = 'rotateY(0deg)';
     nodes.top.classList.remove('is-turning');
@@ -556,16 +736,18 @@ export class ComicReader {
 
   _animateCurlTurn(direction) {
     if (!this.comic) return;
-    // Interruptible animation: finish in-progress turn instantly so fast tapping feels snappy!
-    if (this.isTurning && this.finishTurnNow) {
-      this.finishTurnNow(true);
-    }
+    if (this.isTurning && this.finishTurnNow) this.finishTurnNow(true);
 
     const total = this.comic.pageCount;
     const targetIdx = this.pageIndex + direction;
-    if (targetIdx < 0 || targetIdx >= total) return;
+    if (targetIdx >= total) {
+      this._showEndCard();
+      return;
+    }
+    if (targetIdx < 0) return;
 
     const nodes = this._ensureCurlStage();
+    this._hideOverlayCards();
     this.isTurning = true;
     haptic(7);
 
@@ -582,15 +764,11 @@ export class ComicReader {
       nodes.top.removeEventListener('transitionend', onEnd);
       this.finishTurnNow = null;
       this.isTurning = false;
-      if (commit) {
-        this.pageIndex = targetIdx;
-      }
+      if (commit) this.pageIndex = targetIdx;
       this._syncCurlState();
     };
     const onEnd = (ev) => {
-      if (ev.target === nodes.top && ev.propertyName === 'transform') {
-        finish(true);
-      }
+      if (ev.target === nodes.top && ev.propertyName === 'transform') finish(true);
     };
     this.finishTurnNow = finish;
 
@@ -600,7 +778,6 @@ export class ComicReader {
       nodes.top.style.transition = `transform ${durationMs}ms ${easing}`;
       nodes.underShadow.style.transition = `opacity ${durationMs}ms ease-out`;
       nodes.sheen.style.transition = `opacity ${Math.round(durationMs * 0.65)}ms ease-out`;
-
       nodes.top.addEventListener('transitionend', onEnd);
       requestAnimationFrame(() => {
         nodes.top.style.transform = `rotateY(${hingeDir * 172}deg)`;
@@ -621,7 +798,6 @@ export class ComicReader {
       nodes.sheen.style.opacity = '0.82';
       nodes.top.classList.add('is-turning');
 
-      // Single double-rAF avoids forced synchronous reflow
       requestAnimationFrame(() => {
         requestAnimationFrame(() => {
           if (doneCalled) return;
@@ -641,9 +817,7 @@ export class ComicReader {
   // ==================== MODE 2: ULTRA-FAST 1:1 SLIDE CAROUSEL ====================
 
   _ensureSlideStage() {
-    if (this.slideNodes && this.stage.contains(this.slideNodes.wrap)) {
-      return this.slideNodes;
-    }
+    if (this.slideNodes && this.stage.contains(this.slideNodes.wrap)) return this.slideNodes;
     const wrap = document.createElement('div');
     wrap.className = `slide-stage fit-${this.fitMode}`;
 
@@ -675,6 +849,7 @@ export class ComicReader {
   _syncSlideState() {
     const total = this.comic.pageCount;
     const nodes = this._ensureSlideStage();
+    this._hideOverlayCards();
     this._updateCounter(`${this.pageIndex + 1} / ${total}`);
 
     nodes.track.style.transition = 'none';
@@ -689,9 +864,7 @@ export class ComicReader {
     this._assignImage(nodes.right.img, rightIdx, { showSpinner: false, priority: 'low' });
 
     this._applyZoomAndFit();
-    if (this.canvas.classList.contains('allow-scroll-y')) {
-      this.canvas.scrollTop = 0;
-    }
+    if (this.canvas.classList.contains('allow-scroll-y')) this.canvas.scrollTop = 0;
     this._preloadAround(this.pageIndex);
   }
 
@@ -701,19 +874,22 @@ export class ComicReader {
 
   _animateSlideTurn(direction) {
     if (!this.comic) return;
-    if (this.isTurning && this.finishTurnNow) {
-      this.finishTurnNow(true);
-    }
+    if (this.isTurning && this.finishTurnNow) this.finishTurnNow(true);
     const total = this.comic.pageCount;
     const targetIdx = this.pageIndex + direction;
-    if (targetIdx < 0 || targetIdx >= total) return;
+    if (targetIdx >= total) {
+      this._showEndCard();
+      return;
+    }
+    if (targetIdx < 0) return;
 
     const nodes = this._ensureSlideStage();
+    this._hideOverlayCards();
     this.isTurning = true;
     haptic(6);
 
     const w = this.canvas.clientWidth || window.innerWidth;
-    const visualDir = this.rtl ? -direction : direction; // +1 moves track left (-w)
+    const visualDir = this.rtl ? -direction : direction;
     const durationMs = 240;
     let doneCalled = false;
     let timer = null;
@@ -757,14 +933,15 @@ export class ComicReader {
 
       if (i >= loadMin && i <= loadMax) {
         if (!img.getAttribute('src')) {
+          wrap.classList.add('is-loading');
           const prio = Math.abs(i - centerIdx) <= 1 ? 'high' : 'low';
           img.src = this._pageUrl(i, { priority: prio });
         }
       } else if (Math.abs(i - centerIdx) > unloadDist && img.getAttribute('src')) {
-        // Preserve measured height before releasing decoded bitmap to prevent scroll jumps!
         const h = wrap.offsetHeight;
         if (h > 120) wrap.style.minHeight = `${h}px`;
         img.removeAttribute('src');
+        wrap.classList.add('is-loading');
       }
     }
   }
@@ -777,7 +954,6 @@ export class ComicReader {
     const strip = document.createElement('div');
     strip.className = `scroll-strip fit-${this.fitMode}`;
 
-    // Estimate page aspect ratio from comic cover so placeholders match real heights
     const ratio =
       this.comic.coverWidth && this.comic.coverHeight
         ? Math.max(0.45, Math.min(1.6, this.comic.coverWidth / this.comic.coverHeight))
@@ -789,7 +965,7 @@ export class ComicReader {
     const frag = document.createDocumentFragment();
     for (let i = 0; i < total; i++) {
       const wrap = document.createElement('div');
-      wrap.className = 'scroll-page-sheet';
+      wrap.className = 'scroll-page-sheet is-loading';
       wrap.dataset.pageIndex = String(i);
       wrap.style.minHeight = `${Math.max(320, Math.min(estHeight, 1200))}px`;
 
@@ -797,26 +973,60 @@ export class ComicReader {
       img.alt = `Página ${i + 1} de ${total}`;
       img.decoding = 'async';
       img.onload = () => {
-        if (img.naturalHeight > 0) {
-          wrap.style.minHeight = '';
-        }
+        wrap.classList.remove('is-loading', 'has-error');
+        if (img.naturalHeight > 0) wrap.style.minHeight = '';
       };
+      img.onerror = () => {
+        wrap.classList.remove('is-loading');
+        wrap.classList.add('has-error');
+      };
+
+      const retryBtn = document.createElement('button');
+      retryBtn.type = 'button';
+      retryBtn.className = 'btn btn-secondary scroll-retry-btn';
+      retryBtn.textContent = `Reintentar pág. ${i + 1}`;
+      retryBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        wrap.classList.remove('has-error');
+        wrap.classList.add('is-loading');
+        img.src = this._pageUrl(i, { priority: 'high', bust: true });
+      });
 
       const num = document.createElement('span');
       num.className = 'scroll-page-num';
       num.textContent = `${i + 1} / ${total}`;
 
       wrap._img = img;
-      wrap.append(img, num);
+      wrap.append(img, retryBtn, num);
       this.scrollPageNodes.push(wrap);
       frag.appendChild(wrap);
     }
+
+    // Inline end-of-issue footer inside scroll mode too!
+    const endFooter = document.createElement('div');
+    endFooter.className = 'scroll-end-footer';
+    const nextComic = this.getNextComic ? this.getNextComic(this.comic) : null;
+    if (nextComic) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn btn-primary btn-lg';
+      btn.textContent = `Siguiente: ${nextComic.title} →`;
+      btn.addEventListener('click', () => this.open(nextComic, 0));
+      endFooter.appendChild(btn);
+    } else {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn btn-secondary';
+      btn.textContent = 'Fin del ejemplar · Volver a biblioteca';
+      btn.addEventListener('click', () => this.close());
+      endFooter.appendChild(btn);
+    }
+    frag.appendChild(endFooter);
 
     strip.appendChild(frag);
     this.stage.innerHTML = '';
     this.stage.appendChild(strip);
 
-    // Hydrate initial window right away
     this._hydrateScrollWindow(this.pageIndex);
 
     this.scrollObserver = new IntersectionObserver(
@@ -860,12 +1070,10 @@ export class ComicReader {
     }
   }
 
-  // ==================== MODE 4: DOUBLE-PAGE SPREAD (REUSABLE DOM) ====================
+  // ==================== MODE 4: DOUBLE-PAGE SPREAD ====================
 
   _ensureSpreadStage() {
-    if (this.spreadNodes && this.stage.contains(this.spreadNodes.spread)) {
-      return this.spreadNodes;
-    }
+    if (this.spreadNodes && this.stage.contains(this.spreadNodes.spread)) return this.spreadNodes;
     const spread = document.createElement('div');
     spread.className = `spread-stage fit-${this.fitMode}`;
 
@@ -892,9 +1100,10 @@ export class ComicReader {
     return this.spreadNodes;
   }
 
-  _renderSpreadMode() {
+  _renderSpreadMode(forceReload = false) {
     const total = this.comic.pageCount;
     const showTwo = this.pageIndex > 0 && this.pageIndex + 1 < total;
+    this._hideOverlayCards();
     this._updateCounter(
       showTwo ? `${this.pageIndex + 1}–${this.pageIndex + 2} / ${total}` : `${this.pageIndex + 1} / ${total}`,
     );
@@ -906,19 +1115,17 @@ export class ComicReader {
     nodes.crease.classList.toggle('hidden', !showTwo);
 
     nodes.img1.alt = `Página ${this.pageIndex + 1} de ${total}`;
-    this._assignImage(nodes.img1, this.pageIndex, { showSpinner: true, priority: 'high' });
+    this._assignImage(nodes.img1, this.pageIndex, { showSpinner: true, priority: 'high', forceReload });
 
     if (showTwo) {
       nodes.img2.alt = `Página ${this.pageIndex + 2} de ${total}`;
-      this._assignImage(nodes.img2, this.pageIndex + 1, { showSpinner: false, priority: 'high' });
+      this._assignImage(nodes.img2, this.pageIndex + 1, { showSpinner: false, priority: 'high', forceReload });
     } else {
       nodes.img2.removeAttribute('src');
     }
 
     this._applyZoomAndFit();
-    if (this.canvas.classList.contains('allow-scroll-y')) {
-      this.canvas.scrollTop = 0;
-    }
+    if (this.canvas.classList.contains('allow-scroll-y')) this.canvas.scrollTop = 0;
     this._preloadAround(this.pageIndex + (showTwo ? 1 : 0));
   }
 
@@ -927,7 +1134,11 @@ export class ComicReader {
   next() {
     if (!this.comic) return;
     if (this.readMode === 'scroll') {
-      this.goToPage(Math.min(this.comic.pageCount - 1, this.pageIndex + 1));
+      if (this.pageIndex >= this.comic.pageCount - 1) {
+        this._showEndCard();
+      } else {
+        this.goToPage(Math.min(this.comic.pageCount - 1, this.pageIndex + 1));
+      }
       return;
     }
     if (this.readMode === 'curl') {
@@ -939,16 +1150,21 @@ export class ComicReader {
       return;
     }
     const step = this.pageIndex === 0 ? 1 : 2;
-    const nextIdx = Math.min(this.comic.pageCount - 1, this.pageIndex + step);
-    if (nextIdx !== this.pageIndex) {
-      haptic(7);
-      this.pageIndex = nextIdx;
-      this._renderSpreadMode();
+    if (this.pageIndex + step >= this.comic.pageCount) {
+      this._showEndCard();
+      return;
     }
+    haptic(7);
+    this.pageIndex = Math.min(this.comic.pageCount - 1, this.pageIndex + step);
+    this._renderSpreadMode();
   }
 
   prev() {
     if (!this.comic) return;
+    if (!this.endCard.classList.contains('hidden')) {
+      this.endCard.classList.add('hidden');
+      return;
+    }
     if (this.readMode === 'scroll') {
       this.goToPage(Math.max(0, this.pageIndex - 1));
       return;
@@ -971,6 +1187,7 @@ export class ComicReader {
 
   goToPage(idx) {
     if (!this.comic) return;
+    this._hideOverlayCards();
     const clamped = Math.max(0, Math.min(this.comic.pageCount - 1, idx));
     this.pageIndex = clamped;
     if (this.readMode === 'scroll') {
@@ -1002,7 +1219,6 @@ export class ComicReader {
   // ==================== INTERACTIVE TOUCH / DRAG / PINCH ====================
 
   _bindGestureHandlers() {
-    // 2-finger pinch-to-zoom (rAF throttled, no DOM thrashing)
     this.canvas.addEventListener(
       'touchstart',
       (e) => {
@@ -1051,14 +1267,12 @@ export class ComicReader {
       { passive: true },
     );
 
-    // Single-pointer interactive 3D curl / slide / pan / tap zones
     this.canvas.addEventListener('pointerdown', (e) => {
       if (!this.comic || this.pinchStartDist) return;
       if (e.button !== 0 && e.pointerType === 'mouse') return;
-      if (e.target.closest('button, a, input')) return;
-      if (this.isTurning && this.finishTurnNow) {
-        this.finishTurnNow(true);
-      }
+      if (e.target.closest('button, a, input, .reader-modal-card, .reader-more-menu')) return;
+      this._closeMoreMenu();
+      if (this.isTurning && this.finishTurnNow) this.finishTurnNow(true);
 
       const bookWidth =
         this.readMode === 'curl'
@@ -1076,7 +1290,7 @@ export class ComicReader {
         dy: 0,
         velocityX: 0,
         moved: false,
-        mode: null, // 'pan' | 'curl-next' | 'curl-prev' | 'slide' | 'swipe'
+        mode: null,
         startPanX: this.panX,
         startPanY: this.panY,
         bookWidth,
@@ -1096,10 +1310,7 @@ export class ComicReader {
 
       if (!d.moved && Math.hypot(d.dx, d.dy) > 9) {
         d.moved = true;
-        if (this.readMode === 'scroll') {
-          // Let native vertical scroll handle scrolling without interference
-          return;
-        }
+        if (this.readMode === 'scroll') return;
         if (this.zoom > 105) {
           d.mode = 'pan';
         } else if (Math.abs(d.dx) > Math.abs(d.dy) * 1.15) {
@@ -1131,9 +1342,7 @@ export class ComicReader {
         }
       }
 
-      if (!d.mode) return;
-      if (this.dragRaf) return;
-
+      if (!d.mode || this.dragRaf) return;
       this.dragRaf = requestAnimationFrame(() => {
         this.dragRaf = null;
         if (!this.drag || this.drag !== d) return;
@@ -1146,15 +1355,11 @@ export class ComicReader {
         }
 
         if (d.mode === 'slide' && this.slideNodes) {
-          // Resistance at book edges
           let offset = d.dx;
           const atStart = this.pageIndex === 0;
           const atEnd = this.pageIndex >= this.comic.pageCount - 1;
           const pullingPrev = this.rtl ? d.dx < 0 : d.dx > 0;
-          const pullingNext = !pullingPrev;
-          if ((atStart && pullingPrev) || (atEnd && pullingNext)) {
-            offset *= 0.25;
-          }
+          if ((atStart && pullingPrev) || (atEnd && !pullingPrev)) offset *= 0.25;
           this.slideNodes.track.style.transform = `translate3d(${offset.toFixed(1)}px, 0px, 0px)`;
           return;
         }
@@ -1190,13 +1395,8 @@ export class ComicReader {
         cancelAnimationFrame(this.dragRaf);
         this.dragRaf = null;
       }
-      // Crucial for tablets: pointercancel fires when native vertical scroll takes over!
-      // NEVER treat pointercancel as a tap (prevents HUD flicker & scroll interruption).
-      if (d.mode === 'curl-next' || d.mode === 'curl-prev') {
-        this._syncCurlState();
-      } else if (d.mode === 'slide') {
-        this._syncSlideState();
-      }
+      if (d.mode === 'curl-next' || d.mode === 'curl-prev') this._syncCurlState();
+      else if (d.mode === 'slide') this._syncSlideState();
     };
 
     const handlePointerUp = (e) => {
@@ -1208,22 +1408,17 @@ export class ComicReader {
         this.dragRaf = null;
       }
 
-      // If canvas scrolled vertically during touch, do NOT treat as tap!
-      if (Math.abs(this.canvas.scrollTop - d.startScrollTop) > 6) {
-        return;
-      }
+      if (Math.abs(this.canvas.scrollTop - d.startScrollTop) > 6) return;
 
       if (!d.moved) {
         const now = performance.now();
         const xRatio = e.clientX / window.innerWidth;
 
-        // Scroll mode: simple tap toggles HUD
         if (this.readMode === 'scroll') {
           this.overlay.classList.toggle('hud-hidden');
           return;
         }
 
-        // Double-tap zoom (properly cancels pending single-tap turn!)
         if (now - this.lastTapTime < 260) {
           this.lastTapTime = 0;
           clearTimeout(this.pendingTapTimer);
@@ -1238,6 +1433,7 @@ export class ComicReader {
           haptic(8);
           this._syncButtons();
           this._applyZoomAndFit();
+          this._flashHudPill(`Zoom ${Math.round(this.zoom)}%`);
           return;
         }
         this.lastTapTime = now;
@@ -1245,21 +1441,13 @@ export class ComicReader {
         const runTapAction = () => {
           this.pendingTapTimer = null;
           if (!this.isOpen()) return;
-          if (xRatio < 0.27) {
-            this.rtl ? this.next() : this.prev();
-          } else if (xRatio > 0.73) {
-            this.rtl ? this.prev() : this.next();
-          } else {
-            this.overlay.classList.toggle('hud-hidden');
-          }
+          if (xRatio < 0.27) this.rtl ? this.next() : this.prev();
+          else if (xRatio > 0.73) this.rtl ? this.prev() : this.next();
+          else this.overlay.classList.toggle('hud-hidden');
         };
 
-        // On mouse, act immediately; on touch/pen, brief 210ms window for double-tap zoom in center zone
-        if (d.pointerType === 'mouse' || xRatio < 0.27 || xRatio > 0.73) {
-          runTapAction();
-        } else {
-          this.pendingTapTimer = setTimeout(runTapAction, 210);
-        }
+        if (d.pointerType === 'mouse' || xRatio < 0.27 || xRatio > 0.73) runTapAction();
+        else this.pendingTapTimer = setTimeout(runTapAction, 210);
         return;
       }
 
@@ -1277,12 +1465,15 @@ export class ComicReader {
         const flickLeft = d.velocityX < -7;
         const threshold = w * 0.2;
         let stepDir = 0;
-        if (d.dx < -threshold || flickLeft) {
-          stepDir = this.rtl ? -1 : 1;
-        } else if (d.dx > threshold || flickRight) {
-          stepDir = this.rtl ? 1 : -1;
-        }
+        if (d.dx < -threshold || flickLeft) stepDir = this.rtl ? -1 : 1;
+        else if (d.dx > threshold || flickRight) stepDir = this.rtl ? 1 : -1;
+
         const targetIdx = this.pageIndex + stepDir;
+        if (stepDir > 0 && targetIdx >= this.comic.pageCount) {
+          this._syncSlideState();
+          this._showEndCard();
+          return;
+        }
         const valid = stepDir !== 0 && targetIdx >= 0 && targetIdx < this.comic.pageCount;
 
         this.isTurning = true;
@@ -1385,52 +1576,96 @@ export class ComicReader {
     this.canvas.addEventListener('pointercancel', handleCancel);
   }
 
+  _toggleOfflineAction() {
+    if (!this.comic || !this.offlineManager) return;
+    if (this.offlineManager.isDownloading(this.comic.id)) {
+      this.offlineManager.cancelDownload(this.comic.id);
+    } else if (this.offlineManager.isSaved(this.comic.id)) {
+      if (confirm(`¿Quitar "${this.comic.title}" del almacenamiento offline de este dispositivo?`)) {
+        this.offlineManager.removeComic(this.comic);
+      }
+    } else {
+      this.offlineManager.downloadComic(this.comic);
+    }
+  }
+
+  _toggleFullscreenAction() {
+    if (!document.fullscreenElement) {
+      this.overlay.requestFullscreen?.().catch(() => {});
+    } else {
+      document.exitFullscreen?.().catch(() => {});
+    }
+  }
+
   _bindEvents() {
     document.getElementById('readerCloseBtn').addEventListener('click', () => this.close());
     this.modeBtn.addEventListener('click', () => this.cycleReadMode());
-    this.dirBtn.addEventListener('click', () => this.toggleDirection());
-    this.fitBtn.addEventListener('click', () => this.cycleFitMode());
-    document.getElementById('readerZoomIn').addEventListener('click', () => this.adjustZoom(25));
-    document.getElementById('readerZoomOut').addEventListener('click', () => this.adjustZoom(-25));
+    this.dirBtn?.addEventListener('click', () => this.toggleDirection());
+    this.fitBtn?.addEventListener('click', () => this.cycleFitMode());
+    this.themeBtn?.addEventListener('click', () => this.cycleTheme());
+    document.getElementById('readerZoomIn')?.addEventListener('click', () => this.adjustZoom(25));
+    document.getElementById('readerZoomOut')?.addEventListener('click', () => this.adjustZoom(-25));
+    this.offlineBtn?.addEventListener('click', () => this._toggleOfflineAction());
+    document.getElementById('readerFullscreenBtn')?.addEventListener('click', () => this._toggleFullscreenAction());
 
-    this.offlineBtn?.addEventListener('click', () => {
-      if (!this.comic || !this.offlineManager) return;
-      if (this.offlineManager.isDownloading(this.comic.id)) {
-        this.offlineManager.cancelDownload(this.comic.id);
-      } else if (this.offlineManager.isSaved(this.comic.id)) {
-        this.offlineManager.removeComic(this.comic);
-      } else {
-        this.offlineManager.downloadComic(this.comic);
-      }
+    // Mobile options popover wiring
+    this.moreBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const willOpen = this.moreMenu.classList.contains('hidden');
+      this.moreMenu.classList.toggle('hidden', !willOpen);
+      this.moreBtn.setAttribute('aria-expanded', String(willOpen));
     });
+    document.getElementById('rmDirBtn')?.addEventListener('click', () => { this.toggleDirection(); this._closeMoreMenu(); });
+    document.getElementById('rmFitBtn')?.addEventListener('click', () => { this.cycleFitMode(); this._closeMoreMenu(); });
+    document.getElementById('rmThemeBtn')?.addEventListener('click', () => { this.cycleTheme(); this._closeMoreMenu(); });
+    document.getElementById('rmOfflineBtn')?.addEventListener('click', () => { this._toggleOfflineAction(); this._closeMoreMenu(); });
+    document.getElementById('rmFullscreenBtn')?.addEventListener('click', () => { this._toggleFullscreenAction(); this._closeMoreMenu(); });
 
-    document.getElementById('readerFullscreenBtn')?.addEventListener('click', () => {
-      if (!document.fullscreenElement) {
-        this.overlay.requestFullscreen?.().catch(() => {});
-      } else {
-        document.exitFullscreen?.().catch(() => {});
-      }
+    // Error retry & End-of-issue card actions
+    document.getElementById('readerRetryBtn')?.addEventListener('click', () => this.retryCurrentPage());
+    document.getElementById('readerSkipNextBtn')?.addEventListener('click', () => this.next());
+    document.getElementById('readerOpenNextBtn')?.addEventListener('click', () => {
+      if (this._nextComicRef) this.open(this._nextComicRef, 0);
     });
+    document.getElementById('readerRestartBtn')?.addEventListener('click', () => this.goToPage(0));
+    document.getElementById('readerEndCloseBtn')?.addEventListener('click', () => this.close());
 
     document.getElementById('readerPrevBtn').addEventListener('click', () => (this.rtl ? this.next() : this.prev()));
     document.getElementById('readerNextBtn').addEventListener('click', () => (this.rtl ? this.prev() : this.next()));
 
-    // Debounced slider: updates page counter live while dragging, loads image on pause/release!
+    // Debounced slider + floating preview bubble
+    const showBubble = (val, total) => {
+      if (!this.sliderBubble) return;
+      clearTimeout(this.sliderBubbleTimer);
+      const pct = total > 1 ? ((val - 1) / (total - 1)) * 100 : 0;
+      const readPct = Math.round((val / total) * 100);
+      this.sliderBubble.textContent = `Pág. ${val} / ${total} · ${readPct}%`;
+      this.sliderBubble.style.left = `${Math.max(10, Math.min(90, pct))}%`;
+      this.sliderBubble.classList.remove('hidden');
+    };
+    const hideBubbleSoon = () => {
+      if (!this.sliderBubble) return;
+      clearTimeout(this.sliderBubbleTimer);
+      this.sliderBubbleTimer = setTimeout(() => this.sliderBubble.classList.add('hidden'), 500);
+    };
+
     this.slider.addEventListener('input', () => {
       if (!this.comic) return;
-      const target = Math.max(0, Math.min(this.comic.pageCount - 1, Number(this.slider.value) - 1));
+      const val = Number(this.slider.value);
+      const target = Math.max(0, Math.min(this.comic.pageCount - 1, val - 1));
       this.counter.textContent = `${target + 1} / ${this.comic.pageCount}`;
+      showBubble(target + 1, this.comic.pageCount);
       clearTimeout(this.sliderTimer);
-      this.sliderTimer = setTimeout(() => {
-        this.goToPage(target);
-      }, 130);
+      this.sliderTimer = setTimeout(() => this.goToPage(target), 130);
     });
     this.slider.addEventListener('change', () => {
       if (!this.comic) return;
       clearTimeout(this.sliderTimer);
+      hideBubbleSoon();
       const target = Math.max(0, Math.min(this.comic.pageCount - 1, Number(this.slider.value) - 1));
       this.goToPage(target);
     });
+    this.slider.addEventListener('pointerup', hideBubbleSoon);
 
     this._bindGestureHandlers();
 
@@ -1438,9 +1673,14 @@ export class ComicReader {
       if (!this.isOpen()) return;
       if (e.key === 'Escape') {
         e.preventDefault();
+        if (!this.endCard.classList.contains('hidden')) {
+          this.endCard.classList.add('hidden');
+          return;
+        }
         this.close();
+      } else if (e.key === 't' || e.key === 'T') {
+        this.cycleTheme();
       } else if (this.readMode === 'scroll') {
-        // Explicit keyboard vertical scroll support in Scroll mode on desktop/tablet keyboards
         const step = Math.round((this.canvas.clientHeight || window.innerHeight) * 0.78);
         if (e.key === 'ArrowDown') {
           e.preventDefault();
@@ -1465,7 +1705,7 @@ export class ComicReader {
         } else if (e.key === 'w' || e.key === 'W') {
           this.cycleFitMode();
         } else if (e.key === 'f' || e.key === 'F') {
-          document.getElementById('readerFullscreenBtn')?.click();
+          this._toggleFullscreenAction();
         }
         return;
       } else if (e.key === 'ArrowRight' || e.key === ' ') {
@@ -1503,7 +1743,7 @@ export class ComicReader {
         this._syncButtons();
         this._applyZoomAndFit();
       } else if (e.key === 'f' || e.key === 'F') {
-        document.getElementById('readerFullscreenBtn')?.click();
+        this._toggleFullscreenAction();
       }
     });
   }

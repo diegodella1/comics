@@ -7,16 +7,18 @@
  */
 
 export class CoverFlow {
-  constructor({ viewport, track, aura, scrubber, counter, prevBtn, nextBtn, onSelect, onOpen }) {
+  constructor({ viewport, track, aura, scrubber, scrubberTooltip, counter, prevBtn, nextBtn, onSelect, onOpen }) {
     this.viewport = viewport;
     this.track = track;
     this.aura = aura;
     this.scrubber = scrubber;
+    this.scrubberTooltip = scrubberTooltip;
     this.counter = counter;
     this.prevBtn = prevBtn;
     this.nextBtn = nextBtn;
     this.onSelect = onSelect;
     this.onOpen = onOpen;
+    this.tooltipHideTimer = null;
 
     this.items = [];
     this.nodes = [];
@@ -72,7 +74,11 @@ export class CoverFlow {
       el.dataset.index = String(idx);
 
       const card = document.createElement('div');
-      card.className = 'cf-card';
+      card.className = 'cf-card book-physical';
+      // Physical book page-edge thickness scaled smoothly from thin issue (3px) to 1,200p omnibus (11px)
+      const pages = Number(comic.pageCount || 32);
+      const thickness = Math.max(3, Math.min(11, Math.round(2.5 + Math.sqrt(pages) * 0.25)));
+      card.style.setProperty('--book-thickness', `${thickness}px`);
 
       const img = document.createElement('img');
       img.src = comic.coverUrl;
@@ -169,6 +175,27 @@ export class CoverFlow {
     return this.items[this.targetIndex] || null;
   }
 
+  _showScrubberTooltip(idx) {
+    if (!this.scrubberTooltip || !this.items.length) return;
+    const comic = this.items[idx];
+    if (!comic) return;
+    clearTimeout(this.tooltipHideTimer);
+    const max = Math.max(1, this.items.length - 1);
+    const pct = (idx / max) * 100;
+    const prefix = comic.issueNumber ? `#${comic.issueNumber} · ` : comic.volume ? `Vol. ${comic.volume} · ` : '';
+    this.scrubberTooltip.textContent = `${prefix}${comic.title}`;
+    this.scrubberTooltip.style.left = `calc(${Math.max(8, Math.min(92, pct))}% )`;
+    this.scrubberTooltip.classList.remove('hidden');
+  }
+
+  _hideScrubberTooltipSoon() {
+    if (!this.scrubberTooltip) return;
+    clearTimeout(this.tooltipHideTimer);
+    this.tooltipHideTimer = setTimeout(() => {
+      this.scrubberTooltip.classList.add('hidden');
+    }, 600);
+  }
+
   _emitActive() {
     const comic = this.items[this.targetIndex];
     const total = this.items.length;
@@ -263,8 +290,12 @@ export class CoverFlow {
     this.nextBtn?.addEventListener('click', () => this.step(1));
 
     this.scrubber?.addEventListener('input', () => {
-      this.goTo(Number(this.scrubber.value));
+      const idx = Number(this.scrubber.value);
+      this.goTo(idx);
+      this._showScrubberTooltip(idx);
     });
+    this.scrubber?.addEventListener('pointerup', () => this._hideScrubberTooltipSoon());
+    this.scrubber?.addEventListener('change', () => this._hideScrubberTooltipSoon());
 
     if (typeof ResizeObserver !== 'undefined') {
       const ro = new ResizeObserver((entries) => {

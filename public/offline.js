@@ -256,6 +256,32 @@ export class OfflineManager {
     this.onChange?.({ event: 'cancelled', comicId });
   }
 
+  async getStorageEstimate() {
+    try {
+      if (navigator.storage?.estimate) {
+        const est = await navigator.storage.estimate();
+        return { usage: Number(est.usage || 0), quota: Number(est.quota || 0) };
+      }
+    } catch {}
+    return { usage: this.getTotalOfflineBytes(), quota: 0 };
+  }
+
+  async downloadCollection(comics) {
+    const list = (comics || []).filter((c) => c && !this.isSaved(c.id) && !this.isDownloading(c.id));
+    if (!list.length) return 0;
+    for (const c of list) {
+      await this.downloadComic(c);
+    }
+    return list.length;
+  }
+
+  async clearAllOffline() {
+    const list = this.getSavedComics();
+    for (const c of list) {
+      await this.removeComic(c);
+    }
+  }
+
   async removeComic(comic) {
     if (!comic) return;
     haptic(8);

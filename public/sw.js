@@ -6,19 +6,19 @@
  * - Low-priority background download queue harmonized with server CBR batch extraction
  */
 
-const SHELL_CACHE = 'comics-shell-v4';
-const RUNTIME_CACHE = 'comics-runtime-v4';
+const SHELL_CACHE = 'comics-shell-v5';
+const RUNTIME_CACHE = 'comics-runtime-v5';
 const OFFLINE_CACHE = 'comics-offline-v2';
 const MAX_RUNTIME_ENTRIES = 160;
 
 const SHELL_ASSETS = [
   '/',
   '/index.html',
-  '/styles.css?v=4',
-  '/app.js?v=4',
-  '/coverflow.js?v=4',
-  '/reader.js?v=4',
-  '/offline.js?v=4',
+  '/styles.css?v=7',
+  '/app.js?v=5',
+  '/coverflow.js?v=5',
+  '/reader.js?v=5',
+  '/offline.js?v=5',
   '/manifest.webmanifest',
   '/favicon.svg',
   '/icons/icon-192.png',

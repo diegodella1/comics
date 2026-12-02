@@ -626,7 +626,7 @@ async function runBatchAiFill(mode = 'fill_empty') {
   await loadCatalog();
 }
 
-// ---------- CHUNKED UPLOAD IN ADMIN ----------
+// ---------- XHR CHUNKED UPLOAD IN ADMIN (CONTINUOUS PROGRESS, MB/s, CANCEL, EDIT) ----------
 
 function enqueueAdminFiles(fileList) {
   const validExt = /\.(cbr|cbz|cb7|cbt|pdf|epub)$/i;
@@ -635,16 +635,64 @@ function enqueueAdminFiles(fileList) {
       toast(`Formato no permitido: ${file.name}`, 'error');
       continue;
     }
+    if (file.size <= 0) {
+      toast(`Archivo vacío: ${file.name}`, 'error');
+      continue;
+    }
     state.uploadQueue.push({
       file,
       status: 'pending',
       progress: 0,
       message: `${formatBytes(file.size)} · En cola`,
       error: '',
+      comic: null,
+      cancelled: false,
+      xhr: null,
+      uploadId: null,
     });
   }
   renderAdminUploadQueue();
   if (!state.isUploading) processAdminUploadQueue();
+}
+
+function cancelAdminUploadItem(item) {
+  item.cancelled = true;
+  if (item.xhr) {
+    try { item.xhr.abort(); } catch {}
+  }
+  if (item.uploadId) {
+    fetch(`/api/uploads/${encodeURIComponent(item.uploadId)}`, { method: 'DELETE' }).catch(() => {});
+  }
+  if (item.status === 'pending') {
+    item.status = 'cancelled';
+    item.message = 'Cancelado';
+    item.progress = 0;
+    renderAdminUploadQueue();
+  }
+}
+
+function sendAdminChunkXhr(url, blob, item, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    item.xhr = xhr;
+    xhr.open('PUT', url, true);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable) onProgress(ev.loaded);
+    };
+    xhr.onload = () => {
+      item.xhr = null;
+      if (xhr.status >= 200 && xhr.status < 300) resolve();
+      else {
+        let msg = `Error bloque (${xhr.status})`;
+        try { const d = JSON.parse(xhr.responseText); if (d?.error) msg = d.error; } catch {}
+        reject(new Error(msg));
+      }
+    };
+    xhr.onerror = () => { item.xhr = null; reject(new Error('Error de red')); };
+    xhr.onabort = () => { item.xhr = null; reject(Object.assign(new Error('Cancelado'), { aborted: true })); };
+    xhr.send(blob);
+  });
 }
 
 function renderAdminUploadQueue() {
@@ -659,6 +707,32 @@ function renderAdminUploadQueue() {
     `;
     row.querySelector('.queue-name').textContent = item.file.name;
     row.querySelector('.queue-status').textContent = item.message;
+
+    if (item.status === 'pending' || item.status === 'uploading') {
+      const f = document.createElement('div');
+      f.className = 'offline-dl-footer';
+      const cBtn = document.createElement('button');
+      cBtn.type = 'button';
+      cBtn.className = 'btn-link';
+      cBtn.textContent = 'Cancelar';
+      cBtn.addEventListener('click', () => cancelAdminUploadItem(item));
+      f.append(document.createElement('span'), cBtn);
+      row.appendChild(f);
+    } else if (item.status === 'done' && item.comic) {
+      const f = document.createElement('div');
+      f.className = 'offline-dl-footer';
+      const eBtn = document.createElement('button');
+      eBtn.type = 'button';
+      eBtn.className = 'btn btn-secondary btn-xs';
+      eBtn.textContent = 'Editar metadatos';
+      eBtn.addEventListener('click', () => {
+        closeModal('adminUploadModal');
+        openEditModal(item.comic);
+      });
+      f.append(document.createElement('span'), eBtn);
+      row.appendChild(f);
+    }
+
     if (item.error) {
       const e = document.createElement('div');
       e.className = 'queue-err-msg';
@@ -678,33 +752,43 @@ async function processAdminUploadQueue() {
   while (true) {
     const item = state.uploadQueue.find((i) => i.status === 'pending');
     if (!item) break;
+    if (item.cancelled) continue;
     item.status = 'uploading';
     item.progress = 2;
     item.message = 'Iniciando...';
     renderAdminUploadQueue();
 
-    let uploadId = null;
+    const startedAt = performance.now();
+    let lastRenderAt = 0;
     try {
       const init = await api('/api/uploads/init', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ filename: item.file.name, size: item.file.size }),
       });
-      uploadId = init.uploadId;
+      item.uploadId = init.uploadId;
       const chunkSize = init.chunkSize || state.chunkSize;
       let offset = 0;
 
       while (offset < item.file.size) {
+        if (item.cancelled) throw Object.assign(new Error('Cancelado'), { aborted: true });
         const end = Math.min(offset + chunkSize, item.file.size);
-        const res = await fetch(`/api/uploads/${encodeURIComponent(uploadId)}/chunk?offset=${offset}`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/octet-stream' },
-          body: item.file.slice(offset, end),
-        });
-        if (!res.ok) {
-          const d = await res.json().catch(() => ({}));
-          throw new Error(d.error || `Error bloque (${res.status})`);
-        }
+        const startOffset = offset;
+        await sendAdminChunkXhr(
+          `/api/uploads/${encodeURIComponent(item.uploadId)}/chunk?offset=${offset}`,
+          item.file.slice(offset, end),
+          item,
+          (loaded) => {
+            const now = performance.now();
+            if (now - lastRenderAt < 120) return;
+            lastRenderAt = now;
+            const sent = Math.min(item.file.size, startOffset + loaded);
+            const bps = sent / Math.max(0.2, (now - startedAt) / 1000);
+            item.progress = Math.min(90, Math.round((sent / item.file.size) * 90));
+            item.message = `${item.progress}% · ${formatBytes(bps)}/s`;
+            renderAdminUploadQueue();
+          },
+        );
         offset = end;
         item.progress = Math.min(90, Math.round((offset / item.file.size) * 90));
         item.message = `${item.progress}%`;
@@ -715,34 +799,43 @@ async function processAdminUploadQueue() {
       item.message = 'Indexando portada y páginas...';
       renderAdminUploadQueue();
 
-      const completed = await api(`/api/uploads/${encodeURIComponent(uploadId)}/complete`, {
+      const completed = await api(`/api/uploads/${encodeURIComponent(item.uploadId)}/complete`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({}),
       });
 
-      if (runAi && completed.comic) {
+      let finalComic = completed.comic;
+      if (runAi && finalComic) {
         item.progress = 97;
         item.message = '✨ Completando con IA...';
         renderAdminUploadQueue();
-        await api(`/api/admin/comics/${encodeURIComponent(completed.comic.id)}/ai-fill`, {
+        const aiDone = await api(`/api/admin/comics/${encodeURIComponent(finalComic.id)}/ai-fill`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ mode: 'fill_empty', apply: true }),
-        }).catch(() => {});
+          body: JSON.stringify({ mode: 'enhance', apply: true }),
+        }).catch(() => null);
+        if (aiDone?.comic) finalComic = aiDone.comic;
       }
 
+      item.comic = finalComic;
       item.status = 'done';
       item.progress = 100;
-      item.message = `Listo · ${completed.comic.pageCount} págs`;
+      item.message = `Listo · ${finalComic.pageCount} págs`;
       added++;
       renderAdminUploadQueue();
     } catch (err) {
-      if (uploadId) fetch(`/api/uploads/${encodeURIComponent(uploadId)}`, { method: 'DELETE' }).catch(() => {});
-      item.status = 'error';
-      item.progress = 100;
-      item.message = 'Error';
-      item.error = err.message;
+      if (item.uploadId) fetch(`/api/uploads/${encodeURIComponent(item.uploadId)}`, { method: 'DELETE' }).catch(() => {});
+      if (err.aborted || item.cancelled) {
+        item.status = 'cancelled';
+        item.progress = 0;
+        item.message = 'Cancelado';
+      } else {
+        item.status = 'error';
+        item.progress = 100;
+        item.message = 'Error';
+        item.error = err.message;
+      }
       renderAdminUploadQueue();
     }
   }

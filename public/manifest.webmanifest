@@ -7,8 +7,8 @@
   "display": "standalone",
   "display_override": ["standalone", "minimal-ui"],
   "orientation": "any",
-  "background_color": "#0d0c0b",
-  "theme_color": "#0d0c0b",
+  "background_color": "#0b0a09",
+  "theme_color": "#0b0a09",
   "lang": "es",
   "categories": ["books", "entertainment"],
   "icons": [
