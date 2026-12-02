@@ -299,7 +299,11 @@ function renderTable() {
     const badge = document.createElement('span');
     badge.className = `qual-pill ${comp >= 85 ? 'q-high' : comp >= 50 ? 'q-mid' : 'q-low'}`;
     badge.textContent = `${comp}%`;
-    tdQual.appendChild(badge);
+    badge.title = comic.summary ? 'Incluye sinopsis' : 'Falta sinopsis';
+    const synNote = document.createElement('div');
+    synNote.className = 'list-sub';
+    synNote.textContent = comic.summary ? 'Sinopsis ✓' : 'Sin sinopsis';
+    tdQual.append(badge, synNote);
 
     const tdAct = document.createElement('td');
     tdAct.className = 'col-actions';
@@ -310,8 +314,15 @@ function renderTable() {
     aiBtn.type = 'button';
     aiBtn.className = 'btn btn-ai';
     aiBtn.textContent = '✨ AI';
-    aiBtn.title = 'Autocompletar metadatos faltantes con IA y guardar';
-    aiBtn.addEventListener('click', () => quickAiFillRow(comic, aiBtn));
+    aiBtn.title = 'Completar campos vacíos con IA';
+    aiBtn.addEventListener('click', () => quickAiRow(comic, aiBtn, 'fill_empty'));
+
+    const enhanceBtn = document.createElement('button');
+    enhanceBtn.type = 'button';
+    enhanceBtn.className = 'btn btn-enhance';
+    enhanceBtn.textContent = '🪄 Mejorar';
+    enhanceBtn.title = 'Pulir metadatos, enriquecer tags y generar/mejorar sinopsis en español con IA';
+    enhanceBtn.addEventListener('click', () => quickAiRow(comic, enhanceBtn, 'enhance'));
 
     const editBtn = document.createElement('button');
     editBtn.type = 'button';
@@ -325,7 +336,7 @@ function renderTable() {
     delBtn.textContent = 'Borrar';
     delBtn.addEventListener('click', () => confirmDeleteComic(comic));
 
-    acts.append(aiBtn, editBtn, delBtn);
+    acts.append(aiBtn, enhanceBtn, editBtn, delBtn);
     tdAct.appendChild(acts);
 
     tr.append(tdChk, tdItem, tdSeries, tdType, tdAuth, tdQual, tdAct);
@@ -372,14 +383,16 @@ function openEditModal(comic) {
   openModal('editModal');
 }
 
-async function runModalAiFill() {
+async function runModalAiFill(mode = 'fill_empty') {
   const comic = state.editingComic;
   if (!comic) return;
-  const btn = document.getElementById('editAiFillBtn');
-  const mode = document.getElementById('editAiMode').value;
-  btn.disabled = true;
-  const origText = btn.textContent;
-  btn.textContent = '✨ Analizando...';
+  const fillBtn = document.getElementById('editAiFillBtn');
+  const enhBtn = document.getElementById('editAiEnhanceBtn');
+  const activeBtn = mode === 'enhance' ? enhBtn : fillBtn;
+  fillBtn.disabled = true;
+  enhBtn.disabled = true;
+  const origText = activeBtn.textContent;
+  activeBtn.textContent = mode === 'enhance' ? '🪄 Mejorando...' : '✨ Analizando...';
   document.getElementById('editFormError').classList.add('hidden');
 
   try {
@@ -427,42 +440,55 @@ async function runModalAiFill() {
     }
 
     const badge = document.getElementById('editAiBadge');
-    badge.textContent = `IA (${res.provider}${res.usedVision ? ' + Visión' : ''}): ${changedCount} campos sugeridos. Revisá y tocá Guardar.`;
+    const actionWord = mode === 'enhance' ? 'mejorados' : 'sugeridos';
+    badge.textContent = `IA (${res.provider}${res.usedVision ? ' + Visión' : ''}): ${changedCount} campos ${actionWord}. Revisá y tocá Guardar.`;
     badge.classList.remove('hidden');
     toast(
       changedCount > 0
-        ? `IA completó ${changedCount} campos (${res.provider})`
-        : 'La IA no encontró campos nuevos para agregar (probá modo "sobrescribir todo")',
+        ? `IA ${mode === 'enhance' ? 'mejoró' : 'completó'} ${changedCount} campos (${res.provider})`
+        : 'Sin campos vacíos nuevos — probá el botón "🪄 Mejorar + Sinopsis"',
       changedCount > 0 ? 'success' : 'info',
     );
   } catch (err) {
     document.getElementById('editFormError').textContent = err.message;
     document.getElementById('editFormError').classList.remove('hidden');
   } finally {
-    btn.disabled = false;
-    btn.textContent = origText;
+    fillBtn.disabled = false;
+    enhBtn.disabled = false;
+    activeBtn.textContent = origText;
   }
 }
 
-async function quickAiFillRow(comic, btn) {
+async function quickAiRow(comic, btn, mode = 'fill_empty') {
+  const origLabel = btn.textContent;
   btn.disabled = true;
   btn.textContent = '...';
   try {
     const res = await api(`/api/admin/comics/${encodeURIComponent(comic.id)}/ai-fill`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mode: 'fill_empty', apply: true }),
+      body: JSON.stringify({ mode, apply: true }),
     });
     const n = Object.keys(res.patch || {}).length;
-    toast(
-      n > 0 ? `✨ ${comic.title}: ${n} campos actualizados (${res.provider})` : `${comic.title}: ya estaba completo`,
-      n > 0 ? 'success' : 'info',
-    );
+    const hasSyn = Boolean(res.patch?.summary);
+    if (n > 0) {
+      toast(
+        `${mode === 'enhance' ? '🪄' : '✨'} ${comic.title}: ${n} campos ${mode === 'enhance' ? 'mejorados' : 'completados'}${hasSyn ? ' + sinopsis' : ''} (${res.provider})`,
+        'success',
+      );
+    } else {
+      toast(
+        mode === 'enhance'
+          ? `${comic.title}: la IA no sugirió cambios adicionales`
+          : `${comic.title}: sin vacíos — usá "🪄 Mejorar" para enriquecer y pulir sinopsis`,
+        'info',
+      );
+    }
     await loadCatalog();
   } catch (err) {
     toast(err.message, 'error');
     btn.disabled = false;
-    btn.textContent = '✨ AI';
+    btn.textContent = origLabel;
   }
 }
 
@@ -483,7 +509,7 @@ async function confirmDeleteComic(comic) {
 
 // ---------- BATCH AI FILL ----------
 
-async function runBatchAiFill() {
+async function runBatchAiFill(mode = 'fill_empty') {
   const ids = [...state.selected];
   if (!ids.length) return;
   state.batchAborted = false;
@@ -497,22 +523,23 @@ async function runBatchAiFill() {
   box.classList.remove('hidden');
   let done = 0;
   let updated = 0;
+  const icon = mode === 'enhance' ? '🪄' : '✨';
 
   for (const id of ids) {
     if (state.batchAborted) break;
     const comic = state.comics.find((c) => c.id === id);
-    titleEl.textContent = `✨ Analizando: ${comic?.title || id}`;
+    titleEl.textContent = `${icon} ${mode === 'enhance' ? 'Mejorando' : 'Analizando'}: ${comic?.title || id}`;
     statEl.textContent = `${done} / ${ids.length}`;
     fillEl.style.width = `${Math.max(4, Math.round((done / ids.length) * 100))}%`;
     try {
       const res = await api(`/api/admin/comics/${encodeURIComponent(id)}/ai-fill`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode: 'fill_empty', apply: true }),
+        body: JSON.stringify({ mode, apply: true }),
       });
       const n = Object.keys(res.patch || {}).length;
       if (n > 0) updated++;
-      subEl.textContent = `${comic?.title || ''}: +${n} campos (${res.provider})`;
+      subEl.textContent = `${comic?.title || ''}: ${n} campos${res.patch?.summary ? ' + sinopsis' : ''} (${res.provider})`;
     } catch (err) {
       subEl.textContent = `Error en ${comic?.title || id}: ${err.message}`;
     }
@@ -525,7 +552,7 @@ async function runBatchAiFill() {
   toast(
     state.batchAborted
       ? `Lote detenido (${updated} actualizados)`
-      : `✨ Lote completado: ${updated} de ${ids.length} cómics enriquecidos`,
+      : `${icon} Lote completado: ${updated} de ${ids.length} cómics ${mode === 'enhance' ? 'mejorados' : 'enriquecidos'}`,
     'success',
   );
   state.selected.clear();
@@ -756,7 +783,8 @@ function bindEvents() {
     syncBulkBar();
   });
 
-  document.getElementById('bulkAiBtn').addEventListener('click', runBatchAiFill);
+  document.getElementById('bulkAiBtn').addEventListener('click', () => runBatchAiFill('fill_empty'));
+  document.getElementById('bulkEnhanceBtn').addEventListener('click', () => runBatchAiFill('enhance'));
   document.getElementById('batchAiCancelBtn').addEventListener('click', () => {
     state.batchAborted = true;
   });
@@ -811,7 +839,8 @@ function bindEvents() {
   });
 
   // Edit modal
-  document.getElementById('editAiFillBtn').addEventListener('click', runModalAiFill);
+  document.getElementById('editAiFillBtn').addEventListener('click', () => runModalAiFill('fill_empty'));
+  document.getElementById('editAiEnhanceBtn').addEventListener('click', () => runModalAiFill('enhance'));
   document.getElementById('editDeleteBtn').addEventListener('click', () => {
     if (state.editingComic) confirmDeleteComic(state.editingComic);
   });

@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700;12..96,800&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/styles.css?v=4">
+  <link rel="stylesheet" href="/styles.css?v=5">
 </head>
 <body class="admin-body">
   <header class="masthead">
@@ -109,7 +109,8 @@
       <div id="bulkBar" class="admin-bulk-bar hidden">
         <span id="bulkCountLabel" class="bulk-count">0 seleccionados</span>
         <div class="bulk-actions">
-          <button id="bulkAiBtn" class="btn btn-ai" type="button">✨ Llenar con AI</button>
+          <button id="bulkAiBtn" class="btn btn-ai" type="button" title="Completar solo campos vacíos con IA">✨ Llenar vacíos</button>
+          <button id="bulkEnhanceBtn" class="btn btn-enhance" type="button" title="Revisar, pulir metadatos y generar/mejorar sinopsis en español">🪄 Mejorar + Sinopsis</button>
           <button id="bulkEditBtn" class="btn btn-secondary" type="button">Editar en lote</button>
           <button id="bulkDeleteBtn" class="btn btn-danger" type="button">Borrar</button>
           <button id="bulkClearBtn" class="btn-link" type="button">Deseleccionar</button>
@@ -160,11 +161,8 @@
           <p id="editFilenameHint" class="modal-hint-inline"></p>
         </div>
         <div class="admin-ai-box">
-          <select id="editAiMode" class="select-input" title="Modo de rellenado IA">
-            <option value="fill_empty">IA: solo campos vacíos</option>
-            <option value="overwrite">IA: sobrescribir todo</option>
-          </select>
-          <button id="editAiFillBtn" class="btn btn-ai" type="button">✨ Llenar con AI</button>
+          <button id="editAiFillBtn" class="btn btn-ai" type="button" title="Completa únicamente los campos que estén vacíos">✨ Llenar vacíos</button>
+          <button id="editAiEnhanceBtn" class="btn btn-enhance" type="button" title="Mejora y enriquece todos los campos y redacta una sinopsis completa en español">🪄 Mejorar + Sinopsis</button>
         </div>
       </div>
 
@@ -434,6 +432,6 @@
 
   <div id="toastStack" class="toast-stack" aria-live="polite"></div>
 
-  <script type="module" src="/admin.js?v=5"></script>
+  <script type="module" src="/admin.js?v=6"></script>
 </body>
 </html>

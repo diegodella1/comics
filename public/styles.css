@@ -1804,6 +1804,16 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   filter: brightness(1.08);
 }
 
+.btn-enhance {
+  background: linear-gradient(135deg, #2d7a64, #4ea86d);
+  color: #fff;
+  border-color: rgba(243, 237, 226, 0.22);
+  box-shadow: 0 6px 20px rgba(78, 168, 109, 0.22);
+}
+.btn-enhance:hover:not(:disabled) {
+  filter: brightness(1.09);
+}
+
 .admin-top-bar { display: flex; flex-direction: column; gap: 16px; margin-bottom: 18px; }
 .admin-kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
 .kpi-card {

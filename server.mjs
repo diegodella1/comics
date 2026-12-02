@@ -636,12 +636,12 @@ async function handleRequest(req, res) {
         const comic = db.getComicInternal(id);
         if (!comic) return sendError(res, 404, 'Cómic no encontrado');
         const body = await readJsonBody(req);
-        const mode = body.mode === 'overwrite' ? 'overwrite' : 'fill_empty';
+        const mode = ['overwrite', 'enhance', 'fill_empty'].includes(body.mode) ? body.mode : 'fill_empty';
         const apply = Boolean(body.apply);
         const coverPath = path.join(COVERS_DIR, comic.coverFilename);
         const taxonomy = db.getFacets();
 
-        const aiResult = await enrichComicWithAi(comic, { db, coverPath, taxonomy });
+        const aiResult = await enrichComicWithAi(comic, { db, coverPath, taxonomy, mode });
         const patch = mergeComicMetadata(comic, aiResult.suggestion, mode);
         let updatedComic = null;
         if (apply && Object.keys(patch).length > 0) {
