@@ -1,0 +1,12 @@
+{
+  "name": "comics-archivo",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Biblioteca pública de cómics con CoverFlow 3D, lector web y descargas (CBR/CBZ/CB7/CBT/PDF/EPUB)",
+  "scripts": {
+    "start": "node server.mjs",
+    "check": "node --check server.mjs && node --check lib/db.mjs && node --check lib/auth.mjs && node --check lib/comics.mjs && node --check lib/ai.mjs && node --check public/app.js && node --check public/coverflow.js && node --check public/reader.js && node --check public/offline.js && node --check public/admin.js && node --check public/sw.js && python3 -m py_compile scripts/comic_tool.py",
+    "test": "node tests/smoke.mjs"
+  }
+}

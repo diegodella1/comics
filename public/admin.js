@@ -1,0 +1,989 @@
+/**
+ * Admin Studio frontend:
+ * - First-time setup & scrypt session authentication
+ * - Full comic catalog CRUD (edit every field, regenerate cover page, upload, delete)
+ * - Single-comic & batch "Llenar con AI" with live preview highlighting & multi-provider settings
+ */
+
+const state = {
+  authenticated: false,
+  configured: false,
+  comics: [],
+  facets: {},
+  ai: null,
+  filter: 'all',
+  search: '',
+  sort: 'newest',
+  selected: new Set(),
+  editingComic: null,
+  batchAborted: false,
+  uploadQueue: [],
+  isUploading: false,
+  chunkSize: 16 * 1024 * 1024,
+};
+
+function toast(message, type = 'info') {
+  const stack = document.getElementById('toastStack');
+  const el = document.createElement('div');
+  el.className = `toast ${type}`;
+  el.textContent = message;
+  stack.appendChild(el);
+  setTimeout(() => {
+    el.style.opacity = '0';
+    el.style.transform = 'translateY(8px)';
+    el.style.transition = 'opacity 0.2s ease, transform 0.2s ease';
+    setTimeout(() => el.remove(), 220);
+  }, 3800);
+}
+
+function formatBytes(bytes) {
+  if (!bytes) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let val = bytes;
+  let i = 0;
+  while (val >= 1024 && i < units.length - 1) {
+    val /= 1024;
+    i++;
+  }
+  return `${val >= 10 || i === 0 ? Math.round(val) : val.toFixed(1)} ${units[i]}`;
+}
+
+function formatNumber(n) {
+  return new Intl.NumberFormat('es-AR').format(Number(n || 0));
+}
+
+async function api(url, opts = {}) {
+  const res = await fetch(url, { credentials: 'same-origin', ...opts });
+  let data = null;
+  try {
+    data = await res.json();
+  } catch {
+    data = null;
+  }
+  if (!res.ok) {
+    const err = new Error(data?.error || `Error HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+
+function openModal(id) { document.getElementById(id).classList.remove('hidden'); }
+function closeModal(id) { document.getElementById(id).classList.add('hidden'); }
+
+function computeCompleteness(c) {
+  const checks = [
+    Boolean(c.title),
+    Boolean(c.series),
+    Boolean(c.comicType),
+    Boolean(c.hero),
+    Boolean(c.writer),
+    Boolean(c.publisher),
+    Boolean(c.year),
+    Boolean(c.summary),
+  ];
+  const score = checks.filter(Boolean).length;
+  return Math.round((score / checks.length) * 100);
+}
+
+// ---------- AUTH ----------
+
+async function checkAuth() {
+  const me = await api('/api/admin/me');
+  state.configured = me.configured;
+  state.authenticated = me.authenticated;
+  state.ai = me.ai || null;
+
+  if (!state.authenticated) {
+    document.getElementById('adminWorkspace').classList.add('hidden');
+    document.getElementById('adminHeaderActions').classList.add('hidden');
+    document.getElementById('authSection').classList.remove('hidden');
+    document.getElementById('authUser').value = me.expectedUsername || 'admin';
+
+    if (!state.configured) {
+      document.getElementById('authEyebrow').textContent = 'CONFIGURACIÓN INICIAL';
+      document.getElementById('authTitle').textContent = 'Crear clave de Admin';
+      document.getElementById('authDesc').textContent = 'Es tu primera vez en Admin Studio. Definí tu contraseña para proteger la edición y borrado de cómics.';
+      document.getElementById('authPassConfirmWrap').classList.remove('hidden');
+      document.getElementById('authPassConfirm').required = true;
+      document.getElementById('authSubmitBtn').textContent = 'Crear acceso y entrar';
+    } else {
+      document.getElementById('authEyebrow').textContent = 'ACCESO RESTRINGIDO';
+      document.getElementById('authTitle').textContent = 'Iniciar sesión';
+      document.getElementById('authDesc').textContent = 'Ingresá tu usuario y contraseña de administración.';
+      document.getElementById('authPassConfirmWrap').classList.add('hidden');
+      document.getElementById('authPassConfirm').required = false;
+      document.getElementById('authSubmitBtn').textContent = 'Entrar al Studio';
+    }
+    return;
+  }
+
+  document.getElementById('authSection').classList.add('hidden');
+  document.getElementById('adminHeaderActions').classList.remove('hidden');
+  document.getElementById('adminWorkspace').classList.remove('hidden');
+  syncAiPill();
+  await loadCatalog();
+}
+
+function syncAiPill() {
+  const pill = document.getElementById('aiStatusPill');
+  if (!state.ai) return;
+  const labels = {
+    gemini: 'Gemini Vision',
+    openai: 'OpenAI Vision',
+    anthropic: 'Claude Vision',
+    openrouter: 'OpenRouter',
+    groq: 'Groq Vision',
+    openai_compatible: 'LLM Local',
+    local: 'Local + Wikipedia',
+  };
+  const active = state.ai.activeProvider || 'local';
+  pill.textContent = `✨ IA: ${labels[active] || active}`;
+  pill.classList.toggle('active', active !== 'local');
+}
+
+// ---------- CATALOG ----------
+
+async function loadCatalog() {
+  const params = new URLSearchParams({ sort: state.sort });
+  const data = await api(`/api/comics?${params.toString()}`);
+  state.comics = data.comics || [];
+  state.facets = data.facets || {};
+
+  // Remove stale selections
+  const validIds = new Set(state.comics.map((c) => c.id));
+  for (const id of [...state.selected]) {
+    if (!validIds.has(id)) state.selected.delete(id);
+  }
+
+  populateDatalists();
+  renderKpis();
+  renderTable();
+  syncBulkBar();
+}
+
+function populateDatalists() {
+  const fill = (id, list) => {
+    const dl = document.getElementById(id);
+    if (!dl) return;
+    dl.innerHTML = '';
+    for (const item of list || []) {
+      const opt = document.createElement('option');
+      opt.value = item.name;
+      dl.appendChild(opt);
+    }
+  };
+  fill('dlSeries', state.facets.series);
+  fill('dlHeroes', state.facets.heroes);
+  fill('dlArcs', state.facets.storyArcs);
+  fill('dlWriters', state.facets.writers);
+  fill('dlPublishers', state.facets.publishers);
+}
+
+function renderKpis() {
+  const stats = state.facets.stats || {};
+  const incomplete = state.comics.filter((c) => computeCompleteness(c) < 75).length;
+  document.getElementById('kpiTotal').textContent = formatNumber(state.comics.length);
+  document.getElementById('kpiIncomplete').textContent = formatNumber(incomplete);
+  document.getElementById('kpiPages').textContent = formatNumber(stats.totalPages || 0);
+  document.getElementById('kpiBytes').textContent = formatBytes(stats.totalBytes || 0);
+}
+
+function getFilteredComics() {
+  const q = state.search.trim().toLowerCase();
+  return state.comics.filter((c) => {
+    if (state.filter === 'incomplete' && computeCompleteness(c) >= 75) return false;
+    if (state.filter === 'no-series' && c.series) return false;
+    if (state.filter === 'no-writer' && (c.writer || c.artist)) return false;
+    if (state.filter === 'no-summary' && c.summary) return false;
+    if (q) {
+      const hay = [c.title, c.series, c.hero, c.storyArc, c.writer, c.artist, c.publisher, c.originalFilename, c.comicType]
+        .join(' ')
+        .toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+}
+
+function syncBulkBar() {
+  const bar = document.getElementById('bulkBar');
+  const count = state.selected.size;
+  bar.classList.toggle('hidden', count === 0);
+  document.getElementById('bulkCountLabel').textContent = `${count} ${count === 1 ? 'cómic seleccionado' : 'cómics seleccionados'}`;
+}
+
+function renderTable() {
+  const tbody = document.getElementById('adminTableBody');
+  const list = getFilteredComics();
+  tbody.innerHTML = '';
+
+  if (!list.length) {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td colspan="7" style="text-align:center; padding: 36px; color: var(--ink-muted);">Ningún cómic coincide con este filtro.</td>`;
+    tbody.appendChild(tr);
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  for (const comic of list) {
+    const tr = document.createElement('tr');
+    const comp = computeCompleteness(comic);
+
+    const tdChk = document.createElement('td');
+    tdChk.className = 'col-check';
+    const chk = document.createElement('input');
+    chk.type = 'checkbox';
+    chk.checked = state.selected.has(comic.id);
+    chk.addEventListener('change', () => {
+      if (chk.checked) state.selected.add(comic.id);
+      else state.selected.delete(comic.id);
+      syncBulkBar();
+    });
+    tdChk.appendChild(chk);
+
+    const tdItem = document.createElement('td');
+    const itemWrap = document.createElement('div');
+    itemWrap.className = 'list-item-cell';
+    const thumb = document.createElement('img');
+    thumb.className = 'list-thumb';
+    thumb.src = comic.coverUrl;
+    thumb.alt = comic.title;
+    thumb.loading = 'lazy';
+    thumb.addEventListener('click', () => openEditModal(comic));
+
+    const textDiv = document.createElement('div');
+    const titleEl = document.createElement('div');
+    titleEl.className = 'list-title';
+    titleEl.textContent = comic.title;
+    titleEl.addEventListener('click', () => openEditModal(comic));
+    const subEl = document.createElement('div');
+    subEl.className = 'list-sub';
+    subEl.textContent = `${comic.format} · ${comic.pageCount} págs · ${formatBytes(comic.fileSize)}`;
+    textDiv.append(titleEl, subEl);
+    itemWrap.append(thumb, textDiv);
+    tdItem.appendChild(itemWrap);
+
+    const tdSeries = document.createElement('td');
+    tdSeries.className = 'mono-cell';
+    const seriesParts = [
+      comic.series || '—',
+      comic.volume ? `Vol.${comic.volume}` : '',
+      comic.issueNumber ? `#${comic.issueNumber}` : '',
+    ].filter(Boolean);
+    tdSeries.innerHTML = '';
+    const sTop = document.createElement('div');
+    sTop.style.color = comic.series ? 'var(--ink-primary)' : 'var(--ink-dim)';
+    sTop.textContent = seriesParts.join(' ');
+    const sArc = document.createElement('div');
+    sArc.className = 'list-sub';
+    sArc.textContent = comic.storyArc || '';
+    tdSeries.append(sTop, sArc);
+
+    const tdType = document.createElement('td');
+    tdType.className = 'hide-mobile mono-cell';
+    tdType.textContent = [comic.comicType, comic.hero].filter(Boolean).join(' · ') || '—';
+
+    const tdAuth = document.createElement('td');
+    tdAuth.className = 'hide-mobile';
+    const a1 = document.createElement('div');
+    a1.className = 'mono-cell';
+    a1.textContent = comic.writer || comic.artist || '—';
+    const a2 = document.createElement('div');
+    a2.className = 'list-sub';
+    a2.textContent = [comic.publisher, comic.year].filter(Boolean).join(' · ');
+    tdAuth.append(a1, a2);
+
+    const tdQual = document.createElement('td');
+    tdQual.className = 'hide-mobile';
+    const badge = document.createElement('span');
+    badge.className = `qual-pill ${comp >= 85 ? 'q-high' : comp >= 50 ? 'q-mid' : 'q-low'}`;
+    badge.textContent = `${comp}%`;
+    tdQual.appendChild(badge);
+
+    const tdAct = document.createElement('td');
+    tdAct.className = 'col-actions';
+    const acts = document.createElement('div');
+    acts.className = 'row-actions';
+
+    const aiBtn = document.createElement('button');
+    aiBtn.type = 'button';
+    aiBtn.className = 'btn btn-ai';
+    aiBtn.textContent = '✨ AI';
+    aiBtn.title = 'Autocompletar metadatos faltantes con IA y guardar';
+    aiBtn.addEventListener('click', () => quickAiFillRow(comic, aiBtn));
+
+    const editBtn = document.createElement('button');
+    editBtn.type = 'button';
+    editBtn.className = 'btn btn-secondary';
+    editBtn.textContent = 'Editar';
+    editBtn.addEventListener('click', () => openEditModal(comic));
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'btn btn-danger';
+    delBtn.textContent = 'Borrar';
+    delBtn.addEventListener('click', () => confirmDeleteComic(comic));
+
+    acts.append(aiBtn, editBtn, delBtn);
+    tdAct.appendChild(acts);
+
+    tr.append(tdChk, tdItem, tdSeries, tdType, tdAuth, tdQual, tdAct);
+    frag.appendChild(tr);
+  }
+  tbody.appendChild(frag);
+}
+
+// ---------- EDIT MODAL & AI FILL ----------
+
+function clearAiHighlights() {
+  document.querySelectorAll('#editForm .ai-filled').forEach((el) => el.classList.remove('ai-filled'));
+}
+
+function openEditModal(comic) {
+  state.editingComic = comic;
+  clearAiHighlights();
+  document.getElementById('editFormError').classList.add('hidden');
+  document.getElementById('editAiBadge').classList.add('hidden');
+
+  document.getElementById('editModalTitle').textContent = comic.title;
+  document.getElementById('editFilenameHint').textContent = `Archivo: ${comic.originalFilename} · ${comic.pageCount} págs`;
+  document.getElementById('editCoverPreview').src = comic.coverUrl;
+  document.getElementById('editMaxPage').textContent = String(Math.max(0, comic.pageCount - 1));
+  document.getElementById('fCoverPage').max = String(Math.max(0, comic.pageCount - 1));
+  document.getElementById('fCoverPage').value = String(comic.coverPage || 0);
+
+  document.getElementById('fTitle').value = comic.title || '';
+  document.getElementById('fSeries').value = comic.series || '';
+  document.getElementById('fVolume').value = comic.volume || '';
+  document.getElementById('fIssue').value = comic.issueNumber || '';
+  document.getElementById('fType').value = comic.comicType || '';
+  document.getElementById('fHero').value = comic.hero || '';
+  document.getElementById('fArc').value = comic.storyArc || '';
+  document.getElementById('fWriter').value = comic.writer || '';
+  document.getElementById('fArtist').value = comic.artist || '';
+  document.getElementById('fPublisher').value = comic.publisher || '';
+  document.getElementById('fYear').value = comic.year || '';
+  document.getElementById('fLang').value = comic.language || '';
+  document.getElementById('fDir').value = comic.readingDirection || 'ltr';
+  document.getElementById('fTags').value = (comic.tags || []).join(', ');
+  document.getElementById('fSummary').value = comic.summary || '';
+
+  openModal('editModal');
+}
+
+async function runModalAiFill() {
+  const comic = state.editingComic;
+  if (!comic) return;
+  const btn = document.getElementById('editAiFillBtn');
+  const mode = document.getElementById('editAiMode').value;
+  btn.disabled = true;
+  const origText = btn.textContent;
+  btn.textContent = '✨ Analizando...';
+  document.getElementById('editFormError').classList.add('hidden');
+
+  try {
+    const res = await api(`/api/admin/comics/${encodeURIComponent(comic.id)}/ai-fill`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode, apply: false }),
+    });
+
+    const patch = res.patch || {};
+    const fieldMap = {
+      title: 'fTitle',
+      series: 'fSeries',
+      volume: 'fVolume',
+      issueNumber: 'fIssue',
+      comicType: 'fType',
+      hero: 'fHero',
+      storyArc: 'fArc',
+      writer: 'fWriter',
+      artist: 'fArtist',
+      publisher: 'fPublisher',
+      year: 'fYear',
+      language: 'fLang',
+      readingDirection: 'fDir',
+      summary: 'fSummary',
+    };
+
+    clearAiHighlights();
+    let changedCount = 0;
+    for (const [key, domId] of Object.entries(fieldMap)) {
+      if (patch[key] !== undefined && patch[key] !== null && String(patch[key]).trim() !== '') {
+        const el = document.getElementById(domId);
+        if (el) {
+          el.value = String(patch[key]);
+          el.classList.add('ai-filled');
+          changedCount++;
+        }
+      }
+    }
+    if (Array.isArray(patch.tags) && patch.tags.length) {
+      const el = document.getElementById('fTags');
+      el.value = patch.tags.join(', ');
+      el.classList.add('ai-filled');
+      changedCount++;
+    }
+
+    const badge = document.getElementById('editAiBadge');
+    badge.textContent = `IA (${res.provider}${res.usedVision ? ' + Visión' : ''}): ${changedCount} campos sugeridos. Revisá y tocá Guardar.`;
+    badge.classList.remove('hidden');
+    toast(
+      changedCount > 0
+        ? `IA completó ${changedCount} campos (${res.provider})`
+        : 'La IA no encontró campos nuevos para agregar (probá modo "sobrescribir todo")',
+      changedCount > 0 ? 'success' : 'info',
+    );
+  } catch (err) {
+    document.getElementById('editFormError').textContent = err.message;
+    document.getElementById('editFormError').classList.remove('hidden');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = origText;
+  }
+}
+
+async function quickAiFillRow(comic, btn) {
+  btn.disabled = true;
+  btn.textContent = '...';
+  try {
+    const res = await api(`/api/admin/comics/${encodeURIComponent(comic.id)}/ai-fill`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'fill_empty', apply: true }),
+    });
+    const n = Object.keys(res.patch || {}).length;
+    toast(
+      n > 0 ? `✨ ${comic.title}: ${n} campos actualizados (${res.provider})` : `${comic.title}: ya estaba completo`,
+      n > 0 ? 'success' : 'info',
+    );
+    await loadCatalog();
+  } catch (err) {
+    toast(err.message, 'error');
+    btn.disabled = false;
+    btn.textContent = '✨ AI';
+  }
+}
+
+async function confirmDeleteComic(comic) {
+  if (!confirm(`¿Eliminar definitivamente "${comic.title}" del servidor y de la biblioteca? Esta acción no se puede deshacer.`)) {
+    return;
+  }
+  try {
+    await api(`/api/admin/comics/${encodeURIComponent(comic.id)}`, { method: 'DELETE' });
+    state.selected.delete(comic.id);
+    closeModal('editModal');
+    toast(`Eliminado: ${comic.title}`, 'success');
+    await loadCatalog();
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+// ---------- BATCH AI FILL ----------
+
+async function runBatchAiFill() {
+  const ids = [...state.selected];
+  if (!ids.length) return;
+  state.batchAborted = false;
+
+  const box = document.getElementById('batchAiProgress');
+  const titleEl = document.getElementById('batchAiTitle');
+  const statEl = document.getElementById('batchAiStat');
+  const fillEl = document.getElementById('batchAiFill');
+  const subEl = document.getElementById('batchAiSub');
+
+  box.classList.remove('hidden');
+  let done = 0;
+  let updated = 0;
+
+  for (const id of ids) {
+    if (state.batchAborted) break;
+    const comic = state.comics.find((c) => c.id === id);
+    titleEl.textContent = `✨ Analizando: ${comic?.title || id}`;
+    statEl.textContent = `${done} / ${ids.length}`;
+    fillEl.style.width = `${Math.max(4, Math.round((done / ids.length) * 100))}%`;
+    try {
+      const res = await api(`/api/admin/comics/${encodeURIComponent(id)}/ai-fill`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'fill_empty', apply: true }),
+      });
+      const n = Object.keys(res.patch || {}).length;
+      if (n > 0) updated++;
+      subEl.textContent = `${comic?.title || ''}: +${n} campos (${res.provider})`;
+    } catch (err) {
+      subEl.textContent = `Error en ${comic?.title || id}: ${err.message}`;
+    }
+    done++;
+    statEl.textContent = `${done} / ${ids.length}`;
+    fillEl.style.width = `${Math.round((done / ids.length) * 100)}%`;
+  }
+
+  setTimeout(() => box.classList.add('hidden'), 1200);
+  toast(
+    state.batchAborted
+      ? `Lote detenido (${updated} actualizados)`
+      : `✨ Lote completado: ${updated} de ${ids.length} cómics enriquecidos`,
+    'success',
+  );
+  state.selected.clear();
+  await loadCatalog();
+}
+
+// ---------- CHUNKED UPLOAD IN ADMIN ----------
+
+function enqueueAdminFiles(fileList) {
+  const validExt = /\.(cbr|cbz|cb7|cbt|pdf|epub)$/i;
+  for (const file of Array.from(fileList)) {
+    if (!validExt.test(file.name)) {
+      toast(`Formato no permitido: ${file.name}`, 'error');
+      continue;
+    }
+    state.uploadQueue.push({
+      file,
+      status: 'pending',
+      progress: 0,
+      message: `${formatBytes(file.size)} · En cola`,
+      error: '',
+    });
+  }
+  renderAdminUploadQueue();
+  if (!state.isUploading) processAdminUploadQueue();
+}
+
+function renderAdminUploadQueue() {
+  const wrap = document.getElementById('adminUploadQueue');
+  wrap.innerHTML = '';
+  for (const item of state.uploadQueue) {
+    const row = document.createElement('div');
+    row.className = 'queue-item';
+    row.innerHTML = `
+      <div class="queue-head"><span class="queue-name"></span><span class="queue-status ${item.status}"></span></div>
+      <div class="progress-track"><div class="progress-fill ${item.status}" style="width:${item.progress}%"></div></div>
+    `;
+    row.querySelector('.queue-name').textContent = item.file.name;
+    row.querySelector('.queue-status').textContent = item.message;
+    if (item.error) {
+      const e = document.createElement('div');
+      e.className = 'queue-err-msg';
+      e.textContent = item.error;
+      row.appendChild(e);
+    }
+    wrap.appendChild(row);
+  }
+}
+
+async function processAdminUploadQueue() {
+  if (state.isUploading) return;
+  state.isUploading = true;
+  const runAi = document.getElementById('autoAiOnUpload').checked;
+  let added = 0;
+
+  while (true) {
+    const item = state.uploadQueue.find((i) => i.status === 'pending');
+    if (!item) break;
+    item.status = 'uploading';
+    item.progress = 2;
+    item.message = 'Iniciando...';
+    renderAdminUploadQueue();
+
+    let uploadId = null;
+    try {
+      const init = await api('/api/uploads/init', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filename: item.file.name, size: item.file.size }),
+      });
+      uploadId = init.uploadId;
+      const chunkSize = init.chunkSize || state.chunkSize;
+      let offset = 0;
+
+      while (offset < item.file.size) {
+        const end = Math.min(offset + chunkSize, item.file.size);
+        const res = await fetch(`/api/uploads/${encodeURIComponent(uploadId)}/chunk?offset=${offset}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: item.file.slice(offset, end),
+        });
+        if (!res.ok) {
+          const d = await res.json().catch(() => ({}));
+          throw new Error(d.error || `Error bloque (${res.status})`);
+        }
+        offset = end;
+        item.progress = Math.min(90, Math.round((offset / item.file.size) * 90));
+        item.message = `${item.progress}%`;
+        renderAdminUploadQueue();
+      }
+
+      item.progress = 94;
+      item.message = 'Indexando portada y páginas...';
+      renderAdminUploadQueue();
+
+      const completed = await api(`/api/uploads/${encodeURIComponent(uploadId)}/complete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+
+      if (runAi && completed.comic) {
+        item.progress = 97;
+        item.message = '✨ Completando con IA...';
+        renderAdminUploadQueue();
+        await api(`/api/admin/comics/${encodeURIComponent(completed.comic.id)}/ai-fill`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode: 'fill_empty', apply: true }),
+        }).catch(() => {});
+      }
+
+      item.status = 'done';
+      item.progress = 100;
+      item.message = `Listo · ${completed.comic.pageCount} págs`;
+      added++;
+      renderAdminUploadQueue();
+    } catch (err) {
+      if (uploadId) fetch(`/api/uploads/${encodeURIComponent(uploadId)}`, { method: 'DELETE' }).catch(() => {});
+      item.status = 'error';
+      item.progress = 100;
+      item.message = 'Error';
+      item.error = err.message;
+      renderAdminUploadQueue();
+    }
+  }
+
+  state.isUploading = false;
+  if (added > 0) {
+    toast(`${added} ${added === 1 ? 'cómic agregado' : 'cómics agregados'}`, 'success');
+    await loadCatalog();
+  }
+}
+
+// ---------- SETTINGS ----------
+
+function openSettingsModal() {
+  const ai = state.ai || {};
+  document.getElementById('sAiProvider').value = ai.provider || 'auto';
+  document.getElementById('sAiModel').value = ai.model || '';
+  document.getElementById('sAiBaseUrl').value = ai.baseUrl || '';
+  document.getElementById('sAiKey').value = '';
+  document.getElementById('sAiKeyHint').textContent = ai.hasKey ? `(guardada ${ai.keyHint || 'OK'})` : '(sin clave guardada)';
+  document.getElementById('pCurrent').value = '';
+  document.getElementById('pNew').value = '';
+  openModal('settingsModal');
+}
+
+// ---------- EVENTS ----------
+
+function bindEvents() {
+  document.getElementById('authForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById('authError');
+    errEl.classList.add('hidden');
+    const username = document.getElementById('authUser').value.trim();
+    const password = document.getElementById('authPass').value;
+
+    try {
+      if (!state.configured) {
+        const confirmPass = document.getElementById('authPassConfirm').value;
+        if (password !== confirmPass) {
+          throw new Error('Las contraseñas no coinciden.');
+        }
+        await api('/api/admin/setup', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username, password }),
+        });
+        toast('Cuenta de administración creada', 'success');
+      } else {
+        await api('/api/admin/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username, password }),
+        });
+      }
+      document.getElementById('authPass').value = '';
+      document.getElementById('authPassConfirm').value = '';
+      await checkAuth();
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+    }
+  });
+
+  document.getElementById('adminLogoutBtn').addEventListener('click', async () => {
+    await api('/api/admin/logout', { method: 'POST' }).catch(() => {});
+    await checkAuth();
+  });
+
+  document.getElementById('adminSettingsBtn').addEventListener('click', openSettingsModal);
+  document.getElementById('aiStatusPill').addEventListener('click', openSettingsModal);
+
+  document.getElementById('adminSearchInput').addEventListener('input', (e) => {
+    state.search = e.target.value;
+    renderTable();
+  });
+
+  document.getElementById('adminFilterPills').addEventListener('click', (e) => {
+    const btn = e.target.closest('.pill');
+    if (!btn) return;
+    state.filter = btn.dataset.filter;
+    document.querySelectorAll('#adminFilterPills .pill').forEach((p) => p.classList.toggle('active', p === btn));
+    renderTable();
+  });
+
+  document.getElementById('adminSortSelect').addEventListener('change', (e) => {
+    state.sort = e.target.value;
+    loadCatalog();
+  });
+
+  document.getElementById('selectAllChk').addEventListener('change', (e) => {
+    const list = getFilteredComics();
+    if (e.target.checked) list.forEach((c) => state.selected.add(c.id));
+    else list.forEach((c) => state.selected.delete(c.id));
+    renderTable();
+    syncBulkBar();
+  });
+
+  document.getElementById('bulkClearBtn').addEventListener('click', () => {
+    state.selected.clear();
+    document.getElementById('selectAllChk').checked = false;
+    renderTable();
+    syncBulkBar();
+  });
+
+  document.getElementById('bulkAiBtn').addEventListener('click', runBatchAiFill);
+  document.getElementById('batchAiCancelBtn').addEventListener('click', () => {
+    state.batchAborted = true;
+  });
+
+  document.getElementById('bulkEditBtn').addEventListener('click', () => {
+    document.getElementById('bulkModalHint').textContent = `Se aplicará a ${state.selected.size} cómics`;
+    document.getElementById('bulkEditForm').reset();
+    openModal('bulkEditModal');
+  });
+
+  document.getElementById('bulkEditForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const patch = {
+      series: document.getElementById('bSeries').value.trim(),
+      comicType: document.getElementById('bType').value,
+      hero: document.getElementById('bHero').value.trim(),
+      storyArc: document.getElementById('bArc').value.trim(),
+      writer: document.getElementById('bWriter').value.trim(),
+      publisher: document.getElementById('bPublisher').value.trim(),
+      language: document.getElementById('bLang').value.trim(),
+      readingDirection: document.getElementById('bDir').value,
+    };
+    try {
+      const res = await api('/api/admin/comics/bulk-update', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: [...state.selected], patch }),
+      });
+      closeModal('bulkEditModal');
+      state.selected.clear();
+      toast(`${res.count} cómics actualizados`, 'success');
+      await loadCatalog();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  document.getElementById('bulkDeleteBtn').addEventListener('click', async () => {
+    const ids = [...state.selected];
+    if (!ids.length) return;
+    if (!confirm(`¿Eliminar definitivamente ${ids.length} cómics? Esta acción no se puede deshacer.`)) return;
+    let ok = 0;
+    for (const id of ids) {
+      try {
+        await api(`/api/admin/comics/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        ok++;
+      } catch {}
+    }
+    state.selected.clear();
+    toast(`${ok} cómics eliminados`, 'success');
+    await loadCatalog();
+  });
+
+  // Edit modal
+  document.getElementById('editAiFillBtn').addEventListener('click', runModalAiFill);
+  document.getElementById('editDeleteBtn').addEventListener('click', () => {
+    if (state.editingComic) confirmDeleteComic(state.editingComic);
+  });
+
+  document.getElementById('editForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const comic = state.editingComic;
+    if (!comic) return;
+    const saveBtn = document.getElementById('editSaveBtn');
+    const errEl = document.getElementById('editFormError');
+    errEl.classList.add('hidden');
+    saveBtn.disabled = true;
+    saveBtn.textContent = 'Guardando...';
+
+    try {
+      const payload = {
+        title: document.getElementById('fTitle').value.trim(),
+        series: document.getElementById('fSeries').value.trim(),
+        volume: document.getElementById('fVolume').value.trim(),
+        issueNumber: document.getElementById('fIssue').value.trim(),
+        comicType: document.getElementById('fType').value,
+        hero: document.getElementById('fHero').value.trim(),
+        storyArc: document.getElementById('fArc').value.trim(),
+        writer: document.getElementById('fWriter').value.trim(),
+        artist: document.getElementById('fArtist').value.trim(),
+        publisher: document.getElementById('fPublisher').value.trim(),
+        year: document.getElementById('fYear').value ? Number(document.getElementById('fYear').value) : null,
+        language: document.getElementById('fLang').value.trim(),
+        readingDirection: document.getElementById('fDir').value,
+        tags: document.getElementById('fTags').value,
+        summary: document.getElementById('fSummary').value.trim(),
+        coverPage: Number(document.getElementById('fCoverPage').value || 0),
+      };
+
+      await api(`/api/admin/comics/${encodeURIComponent(comic.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      closeModal('editModal');
+      toast('Metadatos guardados', 'success');
+      await loadCatalog();
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+    } finally {
+      saveBtn.disabled = false;
+      saveBtn.textContent = 'Guardar cambios';
+    }
+  });
+
+  // Upload modal
+  document.getElementById('adminUploadBtn').addEventListener('click', () => {
+    state.uploadQueue = state.uploadQueue.filter((i) => i.status === 'uploading');
+    renderAdminUploadQueue();
+    openModal('adminUploadModal');
+  });
+  const dz = document.getElementById('adminDropZone');
+  const fi = document.getElementById('adminFileInput');
+  dz.addEventListener('click', () => fi.click());
+  fi.addEventListener('change', () => {
+    if (fi.files?.length) {
+      enqueueAdminFiles(fi.files);
+      fi.value = '';
+    }
+  });
+  ['dragenter', 'dragover'].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.add('drag-over'); }));
+  ['dragleave', 'drop'].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.remove('drag-over'); }));
+  dz.addEventListener('drop', (e) => {
+    if (e.dataTransfer?.files?.length) enqueueAdminFiles(e.dataTransfer.files);
+  });
+
+  // AI settings
+  document.getElementById('sAiProvider').addEventListener('change', (e) => {
+    const def = state.ai?.defaultModels?.[e.target.value];
+    if (def) document.getElementById('sAiModel').placeholder = def;
+  });
+
+  document.getElementById('aiSettingsForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const res = await api('/api/admin/ai-settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: document.getElementById('sAiProvider').value,
+          model: document.getElementById('sAiModel').value.trim(),
+          apiKey: document.getElementById('sAiKey').value.trim(),
+          baseUrl: document.getElementById('sAiBaseUrl').value.trim(),
+        }),
+      });
+      state.ai = res.ai;
+      syncAiPill();
+      document.getElementById('sAiKey').value = '';
+      document.getElementById('sAiKeyHint').textContent = state.ai.hasKey ? `(guardada ${state.ai.keyHint || 'OK'})` : '(sin clave guardada)';
+      toast('Configuración de IA guardada', 'success');
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  document.getElementById('clearAiKeyBtn').addEventListener('click', async () => {
+    try {
+      const res = await api('/api/admin/ai-settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: document.getElementById('sAiProvider').value,
+          clearKey: true,
+        }),
+      });
+      state.ai = res.ai;
+      syncAiPill();
+      document.getElementById('sAiKeyHint').textContent = '(sin clave guardada)';
+      toast('Clave de IA eliminada');
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  document.getElementById('testAiBtn').addEventListener('click', async () => {
+    const btn = document.getElementById('testAiBtn');
+    btn.disabled = true;
+    btn.textContent = 'Probando...';
+    try {
+      const res = await api('/api/admin/ai-test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: document.getElementById('sAiProvider').value,
+          model: document.getElementById('sAiModel').value.trim(),
+          apiKey: document.getElementById('sAiKey').value.trim(),
+          baseUrl: document.getElementById('sAiBaseUrl').value.trim(),
+        }),
+      });
+      toast(`Conexión OK (${res.provider} / ${res.model})`, 'success');
+    } catch (err) {
+      toast(`Falló la prueba: ${err.message}`, 'error');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Probar conexión IA';
+    }
+  });
+
+  document.getElementById('passwordForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await api('/api/admin/password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          currentPassword: document.getElementById('pCurrent').value,
+          newPassword: document.getElementById('pNew').value,
+        }),
+      });
+      document.getElementById('pCurrent').value = '';
+      document.getElementById('pNew').value = '';
+      toast('Contraseña actualizada', 'success');
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  document.querySelectorAll('[data-close-modal]').forEach((btn) => {
+    btn.addEventListener('click', () => closeModal(btn.dataset.closeModal));
+  });
+  document.querySelectorAll('.modal-backdrop').forEach((bg) => {
+    bg.addEventListener('click', (e) => {
+      if (e.target === bg) bg.classList.add('hidden');
+    });
+  });
+}
+
+bindEvents();
+checkAuth().catch((err) => {
+  console.error(err);
+  toast('No se pudo conectar con Admin Studio', 'error');
+});

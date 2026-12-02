@@ -1,0 +1,439 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#0d0c0b">
+  <title>Admin Studio — COMICS</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700;12..96,800&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/styles.css?v=4">
+</head>
+<body class="admin-body">
+  <header class="masthead">
+    <div class="masthead-inner">
+      <div class="admin-brand-group">
+        <a href="/" class="brand" title="Volver a la biblioteca pública">
+          <span class="brand-stamp" aria-hidden="true">CM</span>
+          <span class="brand-text">
+            <span class="brand-title">COMICS</span>
+            <span class="brand-sub">ADMIN STUDIO</span>
+          </span>
+        </a>
+        <a href="/" class="btn btn-ghost btn-sm">← Biblioteca</a>
+      </div>
+
+      <div id="adminHeaderActions" class="masthead-actions hidden">
+        <span id="aiStatusPill" class="pill admin-ai-pill" title="Configurar proveedor de IA">IA: Local</span>
+        <button id="adminUploadBtn" class="btn btn-primary" type="button">+ Subir cómics</button>
+        <button id="adminSettingsBtn" class="btn btn-secondary" type="button">Config IA</button>
+        <button id="adminLogoutBtn" class="btn btn-ghost" type="button">Salir</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="main-stage">
+    <!-- AUTH GATE (FIRST-TIME SETUP OR LOGIN) -->
+    <section id="authSection" class="admin-auth-wrap hidden">
+      <div class="modal-panel modal-sm">
+        <div class="modal-eyebrow" id="authEyebrow">ACCESO RESTRINGIDO</div>
+        <h2 id="authTitle">Iniciar sesión</h2>
+        <p id="authDesc" class="modal-desc">Ingresá tus credenciales para editar, borrar y autocompletar metadatos con IA.</p>
+        <form id="authForm" class="stack-form">
+          <label class="field">
+            <span>Usuario</span>
+            <input id="authUser" type="text" value="admin" autocomplete="username" required>
+          </label>
+          <label class="field">
+            <span>Contraseña</span>
+            <input id="authPass" type="password" autocomplete="current-password" minlength="6" required>
+          </label>
+          <label id="authPassConfirmWrap" class="field hidden">
+            <span>Repetir contraseña</span>
+            <input id="authPassConfirm" type="password" autocomplete="new-password" minlength="6">
+          </label>
+          <p id="authError" class="form-error hidden"></p>
+          <button id="authSubmitBtn" class="btn btn-primary btn-full" type="submit">Entrar</button>
+        </form>
+      </div>
+    </section>
+
+    <!-- MAIN ADMIN WORKSPACE -->
+    <section id="adminWorkspace" class="library-section hidden">
+      <div class="admin-top-bar">
+        <div class="admin-kpis">
+          <div class="kpi-card">
+            <span class="kpi-label">EJEMPLARES</span>
+            <strong id="kpiTotal" class="kpi-val">0</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">INCOMPLETOS</span>
+            <strong id="kpiIncomplete" class="kpi-val kpi-warn">0</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">PÁGINAS TOTALES</span>
+            <strong id="kpiPages" class="kpi-val">0</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">ALMACENAMIENTO</span>
+            <strong id="kpiBytes" class="kpi-val">0 B</strong>
+          </div>
+        </div>
+
+        <div class="admin-toolbar">
+          <label class="search-box admin-search">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <input id="adminSearchInput" type="search" placeholder="Filtrar por título, archivo, serie, autor..." autocomplete="off">
+          </label>
+
+          <div class="format-pills" id="adminFilterPills">
+            <button class="pill active" data-filter="all" type="button">Todos</button>
+            <button class="pill" data-filter="incomplete" type="button">Incompletos</button>
+            <button class="pill" data-filter="no-series" type="button">Sin serie</button>
+            <button class="pill" data-filter="no-writer" type="button">Sin autor</button>
+            <button class="pill" data-filter="no-summary" type="button">Sin resumen</button>
+          </div>
+
+          <select id="adminSortSelect" class="select-input">
+            <option value="newest">Más recientes</option>
+            <option value="series">Serie / Orden</option>
+            <option value="title">Título A–Z</option>
+            <option value="size">Mayor tamaño</option>
+          </select>
+        </div>
+      </div>
+
+      <!-- BULK ACTION BAR -->
+      <div id="bulkBar" class="admin-bulk-bar hidden">
+        <span id="bulkCountLabel" class="bulk-count">0 seleccionados</span>
+        <div class="bulk-actions">
+          <button id="bulkAiBtn" class="btn btn-ai" type="button">✨ Llenar con AI</button>
+          <button id="bulkEditBtn" class="btn btn-secondary" type="button">Editar en lote</button>
+          <button id="bulkDeleteBtn" class="btn btn-danger" type="button">Borrar</button>
+          <button id="bulkClearBtn" class="btn-link" type="button">Deseleccionar</button>
+        </div>
+      </div>
+
+      <!-- BATCH AI PROGRESS -->
+      <div id="batchAiProgress" class="queue-item hidden" style="margin-bottom: 14px;">
+        <div class="queue-head">
+          <span id="batchAiTitle" class="queue-name">Autocompletando con IA...</span>
+          <span id="batchAiStat" class="queue-status">0 / 0</span>
+        </div>
+        <div class="progress-track"><div id="batchAiFill" class="progress-fill" style="width: 0%;"></div></div>
+        <div class="offline-dl-footer">
+          <span id="batchAiSub" class="queue-detail-msg">Analizando portadas y metadatos...</span>
+          <button id="batchAiCancelBtn" class="btn-link" type="button">Detener</button>
+        </div>
+      </div>
+
+      <!-- CATALOG TABLE -->
+      <div class="catalog-table-wrap">
+        <table class="catalog-table admin-table">
+          <thead>
+            <tr>
+              <th class="col-check"><input id="selectAllChk" type="checkbox" aria-label="Seleccionar todos"></th>
+              <th>Ejemplar</th>
+              <th>Serie / Arco</th>
+              <th class="hide-mobile">Tipo / Héroe</th>
+              <th class="hide-mobile">Autor / Editorial</th>
+              <th class="hide-mobile">Calidad</th>
+              <th class="col-actions">Acciones</th>
+            </tr>
+          </thead>
+          <tbody id="adminTableBody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <!-- EDIT COMIC MODAL -->
+  <div id="editModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="editModalTitle">
+    <div class="modal-panel modal-detail">
+      <button class="modal-close" data-close-modal="editModal" aria-label="Cerrar">&times;</button>
+      <div class="admin-edit-header">
+        <div>
+          <div class="modal-eyebrow">EDITOR DE METADATOS</div>
+          <h2 id="editModalTitle">Editar cómic</h2>
+          <p id="editFilenameHint" class="modal-hint-inline"></p>
+        </div>
+        <div class="admin-ai-box">
+          <select id="editAiMode" class="select-input" title="Modo de rellenado IA">
+            <option value="fill_empty">IA: solo campos vacíos</option>
+            <option value="overwrite">IA: sobrescribir todo</option>
+          </select>
+          <button id="editAiFillBtn" class="btn btn-ai" type="button">✨ Llenar con AI</button>
+        </div>
+      </div>
+
+      <form id="editForm" class="stack-form">
+        <div class="admin-edit-grid">
+          <div class="admin-cover-col">
+            <img id="editCoverPreview" class="detail-cover-img" src="" alt="">
+            <label class="field" style="margin-top: 10px;">
+              <span>Página de portada (0 a <span id="editMaxPage">0</span>)</span>
+              <input id="fCoverPage" type="number" min="0" step="1" value="0">
+            </label>
+            <div id="editAiBadge" class="admin-ai-meta hidden"></div>
+          </div>
+
+          <div class="form-grid">
+            <label class="field span-2">
+              <span>Título *</span>
+              <input id="fTitle" type="text" required maxlength="240">
+            </label>
+
+            <label class="field">
+              <span>Serie</span>
+              <input id="fSeries" type="text" list="dlSeries" maxlength="180" placeholder="Ej: Animal Man">
+            </label>
+
+            <div class="form-grid-nested">
+              <label class="field">
+                <span>Volumen</span>
+                <input id="fVolume" type="text" maxlength="32" placeholder="Ej: 1">
+              </label>
+              <label class="field">
+                <span>Número (#)</span>
+                <input id="fIssue" type="text" maxlength="32" placeholder="Ej: 01">
+              </label>
+            </div>
+
+            <label class="field">
+              <span>Tipo de cómic</span>
+              <select id="fType">
+                <option value="">— Sin definir —</option>
+                <option value="Superhéroes">Superhéroes</option>
+                <option value="Manga">Manga</option>
+                <option value="Novela Gráfica">Novela Gráfica</option>
+                <option value="Cómic Europeo">Cómic Europeo</option>
+                <option value="Historieta Argentina">Historieta Argentina</option>
+                <option value="Sci-Fi / Fantasía">Sci-Fi / Fantasía</option>
+                <option value="Terror">Terror</option>
+                <option value="Humor / Tiras">Humor / Tiras</option>
+                <option value="Indie / Alternativo">Indie / Alternativo</option>
+              </select>
+            </label>
+
+            <label class="field">
+              <span>Héroe / Personaje principal</span>
+              <input id="fHero" type="text" list="dlHeroes" maxlength="140" placeholder="Ej: Batman">
+            </label>
+
+            <label class="field span-2">
+              <span>Arco / Saga / Edición</span>
+              <input id="fArc" type="text" list="dlArcs" maxlength="180" placeholder="Ej: Omnibus, Year One, La Nevazón">
+            </label>
+
+            <label class="field">
+              <span>Guionista</span>
+              <input id="fWriter" type="text" list="dlWriters" maxlength="180">
+            </label>
+
+            <label class="field">
+              <span>Dibujante</span>
+              <input id="fArtist" type="text" maxlength="180">
+            </label>
+
+            <label class="field">
+              <span>Editorial</span>
+              <input id="fPublisher" type="text" list="dlPublishers" maxlength="140">
+            </label>
+
+            <div class="form-grid-nested">
+              <label class="field">
+                <span>Año</span>
+                <input id="fYear" type="number" min="1900" max="2099" placeholder="1988">
+              </label>
+              <label class="field">
+                <span>Idioma</span>
+                <input id="fLang" type="text" maxlength="12" placeholder="es / en">
+              </label>
+            </div>
+
+            <label class="field">
+              <span>Dirección de lectura</span>
+              <select id="fDir">
+                <option value="ltr">Occidental (LTR)</option>
+                <option value="rtl">Manga (RTL)</option>
+              </select>
+            </label>
+
+            <label class="field">
+              <span>Etiquetas (separadas por coma)</span>
+              <input id="fTags" type="text" placeholder="superhéroes, clásico, vertigo">
+            </label>
+
+            <label class="field span-2">
+              <span>Sinopsis / Resumen</span>
+              <textarea id="fSummary" rows="3" maxlength="4000" placeholder="Breve descripción sin spoilers..."></textarea>
+            </label>
+          </div>
+        </div>
+
+        <p id="editFormError" class="form-error hidden"></p>
+        <div class="modal-footer">
+          <button id="editDeleteBtn" class="btn btn-danger" type="button">Eliminar cómic</button>
+          <div class="footer-right">
+            <button class="btn btn-ghost" type="button" data-close-modal="editModal">Cancelar</button>
+            <button id="editSaveBtn" class="btn btn-primary" type="submit">Guardar cambios</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- BULK EDIT MODAL -->
+  <div id="bulkEditModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-panel modal-lg">
+      <button class="modal-close" data-close-modal="bulkEditModal" aria-label="Cerrar">&times;</button>
+      <div class="modal-eyebrow">EDICIÓN EN LOTE</div>
+      <h2>Editar seleccionados</h2>
+      <p class="modal-desc">Solo los campos que completes acá se aplicarán a los cómics seleccionados. Los vacíos no se modifican.</p>
+      <form id="bulkEditForm" class="stack-form">
+        <div class="form-grid">
+          <label class="field"><span>Serie</span><input id="bSeries" type="text" list="dlSeries"></label>
+          <label class="field">
+            <span>Tipo de cómic</span>
+            <select id="bType">
+              <option value="">(sin cambio)</option>
+              <option value="Superhéroes">Superhéroes</option>
+              <option value="Manga">Manga</option>
+              <option value="Novela Gráfica">Novela Gráfica</option>
+              <option value="Cómic Europeo">Cómic Europeo</option>
+              <option value="Historieta Argentina">Historieta Argentina</option>
+              <option value="Sci-Fi / Fantasía">Sci-Fi / Fantasía</option>
+              <option value="Terror">Terror</option>
+              <option value="Humor / Tiras">Humor / Tiras</option>
+              <option value="Indie / Alternativo">Indie / Alternativo</option>
+            </select>
+          </label>
+          <label class="field"><span>Héroe</span><input id="bHero" type="text" list="dlHeroes"></label>
+          <label class="field"><span>Arco / Saga</span><input id="bArc" type="text" list="dlArcs"></label>
+          <label class="field"><span>Guionista</span><input id="bWriter" type="text" list="dlWriters"></label>
+          <label class="field"><span>Editorial</span><input id="bPublisher" type="text" list="dlPublishers"></label>
+          <label class="field"><span>Idioma</span><input id="bLang" type="text" placeholder="es / en"></label>
+          <label class="field">
+            <span>Dirección</span>
+            <select id="bDir">
+              <option value="">(sin cambio)</option>
+              <option value="ltr">Occidental (LTR)</option>
+              <option value="rtl">Manga (RTL)</option>
+            </select>
+          </label>
+        </div>
+        <div class="modal-footer">
+          <span id="bulkModalHint" class="modal-hint-inline"></span>
+          <div class="footer-right">
+            <button class="btn btn-ghost" type="button" data-close-modal="bulkEditModal">Cancelar</button>
+            <button class="btn btn-primary" type="submit">Aplicar a todos</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- UPLOAD MODAL -->
+  <div id="adminUploadModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-panel modal-lg">
+      <button class="modal-close" data-close-modal="adminUploadModal" aria-label="Cerrar">&times;</button>
+      <div class="modal-eyebrow">AGREGAR EJEMPLARES</div>
+      <h2>Subir cómics</h2>
+      <p class="modal-desc">Arrastrá tus archivos <code>.cbr</code>, <code>.cbz</code>, <code>.cb7</code>, <code>.cbt</code>, <code>.pdf</code> o <code>.epub</code>. Podés activar el autocompletado automático con IA apenas termina cada subida.</p>
+      <label class="admin-check-inline">
+        <input id="autoAiOnUpload" type="checkbox">
+        <span>Ejecutar <strong>✨ Llenar con AI</strong> automáticamente al terminar cada subida</span>
+      </label>
+      <div id="adminDropZone" class="drop-zone" tabindex="0" role="button">
+        <input id="adminFileInput" type="file" multiple accept=".cbr,.cbz,.cb7,.cbt,.pdf,.epub" hidden>
+        <strong>Soltá cómics acá o hacé clic para elegir</strong>
+        <span>Subida por bloques de 16 MB · Sin límite de 100 MB</span>
+      </div>
+      <div id="adminUploadQueue" class="upload-queue"></div>
+      <div class="modal-footer">
+        <span class="modal-hint-inline">Detección de duplicados por SHA-256</span>
+        <button class="btn btn-ghost" type="button" data-close-modal="adminUploadModal">Cerrar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- AI & SECURITY SETTINGS MODAL -->
+  <div id="settingsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-panel modal-lg">
+      <button class="modal-close" data-close-modal="settingsModal" aria-label="Cerrar">&times;</button>
+      <div class="modal-eyebrow">INTELIGENCIA ARTIFICIAL &amp; SEGURIDAD</div>
+      <h2>Configuración del Studio</h2>
+
+      <form id="aiSettingsForm" class="stack-form">
+        <div class="form-grid">
+          <label class="field">
+            <span>Proveedor de IA</span>
+            <select id="sAiProvider">
+              <option value="auto">Automático (según clave o Local + Wikipedia)</option>
+              <option value="gemini">Google Gemini (Vision — recomendado)</option>
+              <option value="openai">OpenAI (GPT-4o mini Vision)</option>
+              <option value="anthropic">Anthropic Claude (Vision)</option>
+              <option value="openrouter">OpenRouter (Vision)</option>
+              <option value="groq">Groq (Llama 4 Vision)</option>
+              <option value="openai_compatible">Ollama / OpenAI-compatible local</option>
+              <option value="local">Solo Local + Wikipedia (sin API key)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Modelo (opcional, vacío usa default)</span>
+            <input id="sAiModel" type="text" placeholder="gemini-2.5-flash">
+          </label>
+          <label class="field span-2">
+            <span>API Key <small id="sAiKeyHint" style="color:var(--brass)"></small></span>
+            <input id="sAiKey" type="password" placeholder="Pegá tu API key (se guarda solo en el servidor, nunca se expone)">
+          </label>
+          <label class="field span-2">
+            <span>Base URL (solo para Ollama / endpoint propio)</span>
+            <input id="sAiBaseUrl" type="url" placeholder="http://127.0.0.1:11434/v1">
+          </label>
+        </div>
+        <div class="modal-footer">
+          <button id="testAiBtn" class="btn btn-secondary" type="button">Probar conexión IA</button>
+          <div class="footer-right">
+            <button id="clearAiKeyBtn" class="btn btn-ghost" type="button">Borrar clave</button>
+            <button class="btn btn-primary" type="submit">Guardar IA</button>
+          </div>
+        </div>
+      </form>
+
+      <hr class="admin-divider">
+
+      <form id="passwordForm" class="stack-form">
+        <div class="modal-eyebrow">CAMBIAR CONTRASEÑA ADMIN</div>
+        <div class="form-grid">
+          <label class="field">
+            <span>Contraseña actual</span>
+            <input id="pCurrent" type="password" required>
+          </label>
+          <label class="field">
+            <span>Nueva contraseña (mín. 6 caracteres)</span>
+            <input id="pNew" type="password" minlength="6" required>
+          </label>
+        </div>
+        <div class="modal-footer">
+          <span class="modal-hint-inline">Sesión protegida con cookie HttpOnly + scrypt</span>
+          <button class="btn btn-secondary" type="submit">Actualizar contraseña</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- AUTOCOMPLETE DATALISTS -->
+  <datalist id="dlSeries"></datalist>
+  <datalist id="dlHeroes"></datalist>
+  <datalist id="dlArcs"></datalist>
+  <datalist id="dlWriters"></datalist>
+  <datalist id="dlPublishers"></datalist>
+
+  <div id="toastStack" class="toast-stack" aria-live="polite"></div>
+
+  <script type="module" src="/admin.js?v=4"></script>
+</body>
+</html>

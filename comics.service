@@ -1,0 +1,25 @@
+[Unit]
+Description=Comics Library, CoverFlow & Web Reader (comics.diegodella.ar)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=diego
+WorkingDirectory=/home/diego/Documents/comics
+Environment=PORT=3491
+Environment=LISTEN_HOST=127.0.0.1
+Environment=DATA_DIR=/home/diego/Documents/comics/data
+ExecStart=/usr/bin/node /home/diego/Documents/comics/server.mjs
+Restart=always
+RestartSec=5
+TimeoutStopSec=15
+KillMode=control-group
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/home/diego/Documents/comics/data
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target
