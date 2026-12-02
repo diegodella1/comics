@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700;12..96,800&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/styles.css?v=5">
+  <link rel="stylesheet" href="/styles.css?v=6">
 </head>
 <body class="admin-body">
   <header class="masthead">
@@ -131,17 +131,16 @@
       </div>
 
       <!-- CATALOG TABLE -->
-      <div class="catalog-table-wrap">
-        <table class="catalog-table admin-table">
+      <div class="admin-table-wrap">
+        <table class="admin-table">
           <thead>
             <tr>
               <th class="col-check"><input id="selectAllChk" type="checkbox" aria-label="Seleccionar todos"></th>
-              <th>Ejemplar</th>
-              <th>Serie / Arco</th>
-              <th class="hide-mobile">Tipo / Héroe</th>
-              <th class="hide-mobile">Autor / Editorial</th>
-              <th class="hide-mobile">Calidad</th>
-              <th class="col-actions">Acciones</th>
+              <th class="col-comic">Ejemplar</th>
+              <th class="col-series">Serie · Arco</th>
+              <th class="col-credits">Autor · Editorial</th>
+              <th class="col-status">Estado</th>
+              <th class="col-act">Acciones</th>
             </tr>
           </thead>
           <tbody id="adminTableBody"></tbody>
@@ -436,6 +435,6 @@
 
   <div id="toastStack" class="toast-stack" aria-live="polite"></div>
 
-  <script type="module" src="/admin.js?v=7"></script>
+  <script type="module" src="/admin.js?v=8"></script>
 </body>
 </html>

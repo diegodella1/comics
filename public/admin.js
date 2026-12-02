@@ -220,7 +220,8 @@ function renderTable() {
 
   if (!list.length) {
     const tr = document.createElement('tr');
-    tr.innerHTML = `<td colspan="7" style="text-align:center; padding: 36px; color: var(--ink-muted);">Ningún cómic coincide con este filtro.</td>`;
+    tr.className = 'admin-empty-row';
+    tr.innerHTML = `<td colspan="6" style="text-align:center; padding: 44px 16px; color: var(--ink-muted);">Ningún cómic coincide con este filtro.</td>`;
     tbody.appendChild(tr);
     return;
   }
@@ -228,118 +229,184 @@ function renderTable() {
   const frag = document.createDocumentFragment();
   for (const comic of list) {
     const tr = document.createElement('tr');
+    const isSel = state.selected.has(comic.id);
+    if (isSel) tr.classList.add('is-selected');
     const comp = computeCompleteness(comic);
 
+    // 1. Checkbox
     const tdChk = document.createElement('td');
     tdChk.className = 'col-check';
     const chk = document.createElement('input');
     chk.type = 'checkbox';
-    chk.checked = state.selected.has(comic.id);
+    chk.checked = isSel;
     chk.addEventListener('change', () => {
-      if (chk.checked) state.selected.add(comic.id);
-      else state.selected.delete(comic.id);
+      if (chk.checked) {
+        state.selected.add(comic.id);
+        tr.classList.add('is-selected');
+      } else {
+        state.selected.delete(comic.id);
+        tr.classList.remove('is-selected');
+      }
       syncBulkBar();
     });
     tdChk.appendChild(chk);
 
+    // 2. Comic (Cover + Title + Format/Size + Synopsis preview)
     const tdItem = document.createElement('td');
+    tdItem.className = 'col-comic';
     const itemWrap = document.createElement('div');
-    itemWrap.className = 'list-item-cell';
+    itemWrap.className = 'admin-comic-cell';
+
     const thumb = document.createElement('img');
-    thumb.className = 'list-thumb';
+    thumb.className = 'admin-thumb';
     thumb.src = comic.coverUrl;
     thumb.alt = comic.title;
     thumb.loading = 'lazy';
     thumb.addEventListener('click', () => openEditModal(comic));
 
     const textDiv = document.createElement('div');
+    textDiv.className = 'admin-comic-text';
+
     const titleEl = document.createElement('div');
-    titleEl.className = 'list-title';
+    titleEl.className = 'admin-comic-title';
     titleEl.textContent = comic.title;
+    titleEl.title = comic.title;
     titleEl.addEventListener('click', () => openEditModal(comic));
+
     const subEl = document.createElement('div');
-    subEl.className = 'list-sub';
-    subEl.textContent = `${comic.format} · ${comic.pageCount} págs · ${formatBytes(comic.fileSize)}`;
+    subEl.className = 'admin-comic-meta';
+    const fmtTag = document.createElement('span');
+    fmtTag.className = 'admin-fmt-pill';
+    fmtTag.textContent = comic.format;
+    const statsSpan = document.createElement('span');
+    statsSpan.textContent = `${comic.pageCount} págs · ${formatBytes(comic.fileSize)}`;
+    subEl.append(fmtTag, statsSpan);
+
     textDiv.append(titleEl, subEl);
+
+    if (comic.summary) {
+      const synPreview = document.createElement('div');
+      synPreview.className = 'admin-syn-preview';
+      synPreview.textContent = comic.summary;
+      synPreview.title = comic.summary;
+      textDiv.appendChild(synPreview);
+    }
+
     itemWrap.append(thumb, textDiv);
     tdItem.appendChild(itemWrap);
 
+    // 3. Series + Volume/Issue + Arc + Hero/Type chips
     const tdSeries = document.createElement('td');
-    tdSeries.className = 'mono-cell';
-    const seriesParts = [
-      comic.series || '—',
-      comic.volume ? `Vol.${comic.volume}` : '',
-      comic.issueNumber ? `#${comic.issueNumber}` : '',
-    ].filter(Boolean);
-    tdSeries.innerHTML = '';
+    tdSeries.className = 'col-series';
+
     const sTop = document.createElement('div');
-    sTop.style.color = comic.series ? 'var(--ink-primary)' : 'var(--ink-dim)';
-    sTop.textContent = seriesParts.join(' ');
-    const sArc = document.createElement('div');
-    sArc.className = 'list-sub';
-    sArc.textContent = comic.storyArc || '';
-    tdSeries.append(sTop, sArc);
+    sTop.className = `admin-cell-primary${comic.series ? '' : ' is-empty'}`;
+    const numBits = [comic.volume ? `Vol. ${comic.volume}` : '', comic.issueNumber ? `#${comic.issueNumber}` : '']
+      .filter(Boolean)
+      .join(' ');
+    sTop.textContent = comic.series ? (numBits ? `${comic.series} · ${numBits}` : comic.series) : 'Sin serie';
+    sTop.title = sTop.textContent;
+    tdSeries.appendChild(sTop);
 
-    const tdType = document.createElement('td');
-    tdType.className = 'hide-mobile mono-cell';
-    tdType.textContent = [comic.comicType, comic.hero].filter(Boolean).join(' · ') || '—';
+    if (comic.storyArc) {
+      const sArc = document.createElement('div');
+      sArc.className = 'admin-cell-sub';
+      sArc.textContent = comic.storyArc;
+      sArc.title = comic.storyArc;
+      tdSeries.appendChild(sArc);
+    }
 
+    const chipRow = document.createElement('div');
+    chipRow.className = 'admin-chip-row';
+    if (comic.comicType) {
+      const c1 = document.createElement('span');
+      c1.className = 'admin-mini-chip';
+      c1.textContent = comic.comicType;
+      chipRow.appendChild(c1);
+    }
+    if (comic.hero) {
+      const c2 = document.createElement('span');
+      c2.className = 'admin-mini-chip is-hero';
+      c2.textContent = comic.hero;
+      chipRow.appendChild(c2);
+    }
+    if (chipRow.childNodes.length) tdSeries.appendChild(chipRow);
+
+    // 4. Writer/Artist + Publisher/Year
     const tdAuth = document.createElement('td');
-    tdAuth.className = 'hide-mobile';
+    tdAuth.className = 'col-credits';
+    const credits = [comic.writer, comic.artist && comic.artist !== comic.writer ? comic.artist : ''].filter(Boolean).join(' · ');
     const a1 = document.createElement('div');
-    a1.className = 'mono-cell';
-    a1.textContent = comic.writer || comic.artist || '—';
+    a1.className = `admin-cell-primary${credits ? '' : ' is-empty'}`;
+    a1.textContent = credits || 'Sin autor';
+    a1.title = credits || '';
+
+    const pubLine = [comic.publisher, comic.year].filter(Boolean).join(' · ');
     const a2 = document.createElement('div');
-    a2.className = 'list-sub';
-    a2.textContent = [comic.publisher, comic.year].filter(Boolean).join(' · ');
+    a2.className = 'admin-cell-sub';
+    a2.textContent = pubLine || 'Sin editorial';
+    a2.title = pubLine || '';
     tdAuth.append(a1, a2);
 
+    // 5. Quality / Status (progress bar + % + synopsis dot)
     const tdQual = document.createElement('td');
-    tdQual.className = 'hide-mobile';
+    tdQual.className = 'col-status';
+    const qualTier = comp >= 85 ? 'q-high' : comp >= 50 ? 'q-mid' : 'q-low';
     const badge = document.createElement('span');
-    badge.className = `qual-pill ${comp >= 85 ? 'q-high' : comp >= 50 ? 'q-mid' : 'q-low'}`;
+    badge.className = `qual-pill ${qualTier}`;
     badge.textContent = `${comp}%`;
-    badge.title = comic.summary ? 'Incluye sinopsis' : 'Falta sinopsis';
-    const synNote = document.createElement('div');
-    synNote.className = 'list-sub';
-    synNote.textContent = comic.summary ? 'Sinopsis ✓' : 'Sin sinopsis';
-    tdQual.append(badge, synNote);
 
+    const barTrack = document.createElement('div');
+    barTrack.className = 'admin-qual-track';
+    const barFill = document.createElement('div');
+    barFill.className = `admin-qual-fill ${qualTier}`;
+    barFill.style.width = `${comp}%`;
+    barTrack.appendChild(barFill);
+
+    const synNote = document.createElement('div');
+    synNote.className = `admin-syn-flag${comic.summary ? ' has-syn' : ''}`;
+    synNote.textContent = comic.summary ? '● Sinopsis' : '○ Sin sinopsis';
+
+    tdQual.append(badge, barTrack, synNote);
+
+    // 6. Actions (clean compact buttons + trash icon)
     const tdAct = document.createElement('td');
-    tdAct.className = 'col-actions';
+    tdAct.className = 'col-act';
     const acts = document.createElement('div');
-    acts.className = 'row-actions';
+    acts.className = 'admin-row-actions';
 
     const aiBtn = document.createElement('button');
     aiBtn.type = 'button';
-    aiBtn.className = 'btn btn-ai';
+    aiBtn.className = 'btn btn-ai btn-xs';
     aiBtn.textContent = '✨ AI';
     aiBtn.title = 'Completar campos vacíos con IA';
     aiBtn.addEventListener('click', () => quickAiRow(comic, aiBtn, 'fill_empty'));
 
     const enhanceBtn = document.createElement('button');
     enhanceBtn.type = 'button';
-    enhanceBtn.className = 'btn btn-enhance';
+    enhanceBtn.className = 'btn btn-enhance btn-xs';
     enhanceBtn.textContent = '🪄 Mejorar';
     enhanceBtn.title = 'Pulir metadatos, enriquecer tags y generar/mejorar sinopsis en español con IA';
     enhanceBtn.addEventListener('click', () => quickAiRow(comic, enhanceBtn, 'enhance'));
 
     const editBtn = document.createElement('button');
     editBtn.type = 'button';
-    editBtn.className = 'btn btn-secondary';
+    editBtn.className = 'btn btn-secondary btn-xs';
     editBtn.textContent = 'Editar';
     editBtn.addEventListener('click', () => openEditModal(comic));
 
     const delBtn = document.createElement('button');
     delBtn.type = 'button';
-    delBtn.className = 'btn btn-danger';
-    delBtn.textContent = 'Borrar';
+    delBtn.className = 'admin-del-icon';
+    delBtn.title = `Eliminar "${comic.title}"`;
+    delBtn.setAttribute('aria-label', `Eliminar ${comic.title}`);
+    delBtn.innerHTML = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>`;
     delBtn.addEventListener('click', () => confirmDeleteComic(comic));
 
     acts.append(aiBtn, enhanceBtn, editBtn, delBtn);
     tdAct.appendChild(acts);
 
-    tr.append(tdChk, tdItem, tdSeries, tdType, tdAuth, tdQual, tdAct);
+    tr.append(tdChk, tdItem, tdSeries, tdAuth, tdQual, tdAct);
     frag.appendChild(tr);
   }
   tbody.appendChild(frag);
