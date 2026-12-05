@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Comics" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="android:windowBackground">@color/obsidian</item>
+        <item name="colorPrimary">@color/accent_red</item>
+        <item name="colorPrimaryVariant">@color/accent_red</item>
+        <item name="colorSecondary">@color/accent_gold</item>
+        <item name="colorSurface">@color/surface</item>
+        <item name="colorOnPrimary">@color/ink_primary</item>
+        <item name="colorOnSurface">@color/ink_primary</item>
+        <item name="android:statusBarColor">@color/obsidian</item>
+        <item name="android:navigationBarColor">@color/obsidian</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+    </style>
+
+    <style name="ComicsDialogTheme" parent="ThemeOverlay.MaterialComponents.Dark.ActionBar">
+        <item name="android:windowBackground">@android:color/transparent</item>
+    </style>
+</resources>

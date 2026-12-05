@@ -162,6 +162,16 @@ Los datos persistentes viven en `data/` (`comics.sqlite`, `files/`, `covers/`, `
 
 ---
 
+## App Android (APK · LineageOS & Tablets)
+
+Cliente nativo en Kotlin ubicado en [`android/`](./android/README.md), sin dependencias de Google Play Services (compatible con Android 7.0+ y LineageOS):
+
+- **Descarga directa del APK:** [comics-v1.0.0.apk](https://github.com/diegodella1/comics/releases/latest/download/comics-v1.0.0.apk) (ver [Releases](https://github.com/diegodella1/comics/releases))
+- Conecta a cualquier servidor self-hosted (HTTPS / Cloudflare Tunnel o HTTP en LAN/Tailscale).
+- Almacenamiento offline persistente en `filesDir/offline_store/`, modo inmersivo, pantalla siempre encendida al leer, paso de página con teclas de volumen y subida/descarga nativa de archivos.
+
+---
+
 ## Estructura del proyecto
 
 ```text
@@ -184,6 +194,7 @@ Los datos persistentes viven en `data/` (`comics.sqlite`, `files/`, `covers/`, `
 │   ├── offline.js          # Gestor de descargas offline y PWA install prompt
 │   ├── sw.js               # Service Worker (SWR app shell + offline-first + LRU runtime)
 │   └── styles.css          # Sistema de diseño oscuro editorial + responsive tablet/mobile
+├── android/                # App nativa Kotlin para Android / LineageOS (APK)
 └── tests/
     └── smoke.mjs           # Suite end-to-end (formatos, lector, admin, IA y borrado)
 ```

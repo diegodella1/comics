@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">COMICS</string>
+    <string name="setup_eyebrow">BÓVEDA GRÁFICA · ANDROID</string>
+    <string name="setup_title">Conectá tu servidor COMICS</string>
+    <string name="setup_subtitle">Ingresá la dirección de tu servidor self-hosted (Cloudflare Tunnel, dominio HTTPS o IP de tu red local).</string>
+    <string name="setup_url_hint">https://comics.tudominio.com  o  http://192.168.1.50:3491</string>
+    <string name="setup_connect">Conectar y abrir</string>
+    <string name="setup_test">Probar conexión</string>
+    <string name="setup_open_offline">Abrir en modo offline</string>
+    <string name="setup_recent_label">SERVIDORES RECIENTES</string>
+    <string name="error_title">No se pudo conectar al servidor</string>
+    <string name="error_retry">Reintentar</string>
+    <string name="error_offline">Leer cómics offline</string>
+    <string name="error_change_server">Cambiar servidor</string>
+    <string name="settings_title">Ajustes Android</string>
+    <string name="settings_server_label">Servidor actual</string>
+    <string name="settings_volume_keys">Teclas de volumen para pasar página</string>
+    <string name="settings_volume_keys_desc">Vol− avanza · Vol+ retrocede mientras leés</string>
+    <string name="settings_keep_screen">Mantener pantalla encendida al leer</string>
+    <string name="settings_keep_screen_desc">Evita que la tablet se bloquee en medio de un cómic</string>
+    <string name="settings_immersive">Pantalla completa inmersiva al leer</string>
+    <string name="settings_immersive_desc">Oculta barra de estado y navegación dentro del lector</string>
+    <string name="settings_storage_label">Almacenamiento offline en este dispositivo</string>
+    <string name="settings_clear_cache">Limpiar caché temporal</string>
+    <string name="settings_change_server">Cambiar servidor</string>
+    <string name="settings_open_admin">Abrir Admin Studio</string>
+    <string name="settings_reload">Recargar app</string>
+    <string name="settings_close">Cerrar</string>
+    <string name="back_exit_hint">Tocá atrás de nuevo para salir</string>
+</resources>

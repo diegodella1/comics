@@ -5,3 +5,13 @@ node_modules/
 __pycache__/
 *.pyc
 .DS_Store
+
+# Android build artifacts
+android/.gradle/
+android/local.properties
+android/app/build/
+android/build/
+android/app/src/main/assets/web/
+android/*.keystore
+android/*.jks
+android/dist/

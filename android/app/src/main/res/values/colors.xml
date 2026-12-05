@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="obsidian">#0B0A09</color>
+    <color name="surface">#151311</color>
+    <color name="surface_elevated">#1E1B18</color>
+    <color name="border">#2D2824</color>
+    <color name="ink_primary">#F4EFE9</color>
+    <color name="ink_secondary">#A89F96</color>
+    <color name="ink_muted">#746C64</color>
+    <color name="accent_red">#E63B2E</color>
+    <color name="accent_gold">#D4A259</color>
+    <color name="success_green">#3FB950</color>
+</resources>
