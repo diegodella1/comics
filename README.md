@@ -166,7 +166,8 @@ Los datos persistentes viven en `data/` (`comics.sqlite`, `files/`, `covers/`, `
 
 Cliente nativo en Kotlin ubicado en [`android/`](./android/README.md), sin dependencias de Google Play Services (compatible con Android 7.0+ y LineageOS):
 
-- **Descarga directa del APK:** [comics-v1.0.0.apk](https://github.com/diegodella1/comics/releases/latest/download/comics-v1.0.0.apk) (ver [Releases](https://github.com/diegodella1/comics/releases))
+- **Descarga directa del APK:** [comics-latest.apk](https://github.com/diegodella1/comics/releases/latest/download/comics-latest.apk) (ver [Releases](https://github.com/diegodella1/comics/releases))
+- **Modo Full-Full para tablet (sin menús):** aprovecha el 100% de la pantalla de punta a punta (sin barras de Android ni menús visibles). Deslizá desde el borde superior/inferior o tocá con 2 dedos para desplegar y ocultar el menú en cualquier momento.
 - Conecta a cualquier servidor self-hosted (HTTPS / Cloudflare Tunnel o HTTP en LAN/Tailscale).
 - Almacenamiento offline persistente en `filesDir/offline_store/`, modo inmersivo, pantalla siempre encendida al leer, paso de página con teclas de volumen y subida/descarga nativa de archivos.
 

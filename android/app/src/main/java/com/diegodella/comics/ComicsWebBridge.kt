@@ -22,6 +22,9 @@ class ComicsWebBridge(
     fun getAppVersion(): String = BuildConfig.VERSION_NAME
 
     @JavascriptInterface
+    fun isFullFullEnabled(): Boolean = prefs.immersiveReader
+
+    @JavascriptInterface
     fun onReaderStateChanged(isOpen: Boolean) {
         onReaderStateChangedCallback(isOpen)
     }

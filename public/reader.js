@@ -22,6 +22,302 @@ const VALID_THEMES = ['obsidian', 'studio', 'paper'];
 const THEME_LABELS = { obsidian: 'Obsidiana', studio: 'Estudio', paper: 'Papel Prensa' };
 const IMAGE_CACHE_LIMIT = 10;
 
+window.__comicsRealCurlV2 = true;
+
+function drawContainedImage(ctx, img, w, h) {
+  if (!img || !img.complete || !img.naturalWidth || !img.naturalHeight) return;
+  const imgRatio = img.naturalWidth / img.naturalHeight;
+  const boxRatio = w / h;
+  let dw = w;
+  let dh = h;
+  let dx = 0;
+  let dy = 0;
+  if (Math.abs(imgRatio - boxRatio) > 0.015) {
+    if (imgRatio > boxRatio) {
+      dh = w / imgRatio;
+      dy = (h - dh) * 0.5;
+    } else {
+      dw = h * imgRatio;
+      dx = (w - dw) * 0.5;
+    }
+  }
+  ctx.drawImage(img, dx, dy, dw, dh);
+}
+
+/**
+ * Real cylindrical bending 3D paper curl renderer (60/120fps GPU-composited Canvas 2D).
+ * Renders a flexible curved sheet rolling over a tilted cylinder with glossy specular sheen,
+ * translucent mirrored printed backside, and dynamic cast shadows onto the next page.
+ */
+function renderCylindricalPageCurl(canvas, frontImg, underImg, progress, grabY = 0.72, rtl = false) {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  const rect = canvas.getBoundingClientRect();
+  const w = rect.width;
+  const h = rect.height;
+  if (w < 8 || h < 8) return;
+
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const bw = Math.max(1, Math.round(w * dpr));
+  const bh = Math.max(1, Math.round(h * dpr));
+  if (canvas.width !== bw || canvas.height !== bh) {
+    canvas.width = bw;
+    canvas.height = bh;
+  }
+
+  const p = Math.max(0, Math.min(1, progress));
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  const drawPageLocal = (img, mirror) => {
+    const flip = Boolean(mirror) !== Boolean(rtl);
+    ctx.save();
+    if (flip) {
+      ctx.translate(w, 0);
+      ctx.scale(-1, 1);
+    }
+    drawContainedImage(ctx, img, w, h);
+    ctx.restore();
+  };
+
+  // Canonical LTR space: turning edge on right (x = w), spine on left (x = 0).
+  // For RTL manga, mirror the canvas geometry so turning edge is visually on left.
+  ctx.save();
+  if (rtl) {
+    ctx.translate(w, 0);
+    ctx.scale(-1, 1);
+  }
+
+  // Layer 1: Next page underneath
+  ctx.fillStyle = '#0c0b0a';
+  ctx.fillRect(0, 0, w, h);
+  if (underImg && underImg.complete && underImg.naturalWidth) {
+    drawPageLocal(underImg, false);
+  }
+
+  if (p >= 0.999) {
+    ctx.restore();
+    return;
+  }
+  if (p <= 0.001) {
+    drawPageLocal(frontImg, false);
+    ctx.restore();
+    return;
+  }
+
+  const cx = w * 0.5;
+  const cy = h * 0.5;
+  const clampedGrabY = Math.max(0.14, Math.min(0.86, grabY));
+  const liftEnv = Math.sin(p * Math.PI);
+  const tilt = (clampedGrabY - 0.5) * 0.46 * Math.sin(Math.min(1, p * 1.1) * Math.PI * 0.85 + 0.12);
+  const cosT = Math.cos(tilt);
+  const sinT = Math.sin(tilt);
+
+  const halfU = cx * Math.abs(cosT) + cy * Math.abs(sinT);
+  const halfV = cx * Math.abs(sinT) + cy * Math.abs(cosT);
+  const R = w * (0.085 + 0.085 * liftEnv);
+  const foldU = halfU - p * (2 * halfU + Math.PI * R * 0.48);
+
+  const drawFrontInUV = () => {
+    ctx.save();
+    ctx.rotate(-tilt);
+    ctx.translate(-cx, -cy);
+    drawPageLocal(frontImg, false);
+    ctx.restore();
+  };
+
+  const clipPageRectInUV = () => {
+    ctx.rotate(-tilt);
+    ctx.translate(-cx, -cy);
+    ctx.beginPath();
+    ctx.rect(0, 0, w, h);
+    ctx.clip();
+  };
+
+  // Enter rotated cylinder-axis coordinate frame (u along curl travel, v along cylinder axis)
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(tilt);
+
+  // Layer 2: Soft cast shadow from the raised curved arch onto the next page underneath
+  const shadowReach = R * (1.7 + 1.1 * liftEnv);
+  if (shadowReach > 2) {
+    const shGrad = ctx.createLinearGradient(foldU, 0, foldU + shadowReach, 0);
+    shGrad.addColorStop(0, `rgba(0, 0, 0, ${(0.56 * (0.45 + 0.55 * liftEnv)).toFixed(3)})`);
+    shGrad.addColorStop(0.35, `rgba(0, 0, 0, ${(0.24 * liftEnv).toFixed(3)})`);
+    shGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = shGrad;
+    ctx.fillRect(foldU, -halfV - 20, shadowReach, halfV * 2 + 40);
+  }
+
+  // Layer 3: Flat uncurled portion of current page (u <= foldU)
+  if (foldU > -halfU) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(-halfU - 20, -halfV - 20, foldU - (-halfU - 20) + 0.6, halfV * 2 + 40);
+    ctx.clip();
+    drawFrontInUV();
+
+    // Subtle concave shadow leading into the cylinder bend
+    const creaseW = R * 0.48;
+    const crGrad = ctx.createLinearGradient(foldU - creaseW, 0, foldU, 0);
+    crGrad.addColorStop(0, 'rgba(0, 0, 0, 0)');
+    crGrad.addColorStop(1, `rgba(0, 0, 0, ${(0.18 * (0.4 + 0.6 * liftEnv)).toFixed(3)})`);
+    ctx.fillStyle = crGrad;
+    ctx.fillRect(foldU - creaseW, -halfV - 20, creaseW + 1, halfV * 2 + 40);
+    ctx.restore();
+  }
+
+  // Layer 4: Curved FRONT ascending arch (alpha: 0 -> PI/2)
+  const frontSteps = 12;
+  const halfPi = Math.PI * 0.5;
+  for (let i = 0; i < frontSteps; i++) {
+    const a0 = (i / frontSteps) * halfPi;
+    const a1 = ((i + 1) / frontSteps) * halfPi;
+    const u0 = foldU + R * a0;
+    const u1 = foldU + R * a1;
+    if (u0 > halfU || u1 < -halfU) continue;
+
+    const x0 = foldU + R * Math.sin(a0);
+    const x1 = foldU + R * Math.sin(a1);
+    const du = u1 - u0;
+    const dx = x1 - x0;
+    if (dx < 0.08 || du < 0.08) continue;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(x0 - 0.35, -halfV - 20, dx + 1.0, halfV * 2 + 40);
+    ctx.clip();
+
+    ctx.save();
+    ctx.translate(x0, 0);
+    ctx.scale(dx / du, 1);
+    ctx.translate(-u0, 0);
+    clipPageRectInUV();
+    ctx.fillStyle = '#141210';
+    ctx.fillRect(0, 0, w, h);
+    drawPageLocal(frontImg, false);
+
+    // Cylindrical lighting on front arch (concave shade -> glossy highlight -> crest shade)
+    const midA = (a0 + a1) * 0.5;
+    const spec = Math.pow(Math.sin(midA * 1.12), 2.2) * 0.22;
+    const rimDark = Math.pow(midA / halfPi, 3.0) * 0.24;
+    const baseDark = Math.pow(1 - midA / halfPi, 2.2) * 0.14;
+    if (spec > 0.01) {
+      ctx.fillStyle = `rgba(255, 252, 244, ${spec.toFixed(3)})`;
+      ctx.fillRect(0, 0, w, h);
+    }
+    if (rimDark + baseDark > 0.01) {
+      ctx.fillStyle = `rgba(0, 0, 0, ${(rimDark + baseDark).toFixed(3)})`;
+      ctx.fillRect(0, 0, w, h);
+    }
+    ctx.restore();
+    ctx.restore();
+  }
+
+  // Layer 5: Curled-over flat backside flap (u > foldU + PI * R), reflected over foldU
+  const flapSourceStart = foldU + Math.PI * R;
+  if (flapSourceStart < halfU) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(-halfU * 3 - 40, -halfV - 20, foldU - (-halfU * 3 - 40) + 0.8, halfV * 2 + 40);
+    ctx.clip();
+
+    ctx.save();
+    ctx.translate(2 * foldU + Math.PI * R, 0);
+    ctx.scale(-1, 1);
+
+    // Cast soft shadow under the curled flap onto the flat left half
+    ctx.save();
+    ctx.rotate(-tilt);
+    ctx.translate(-cx, -cy);
+    ctx.shadowColor = `rgba(0, 0, 0, ${(0.42 * (0.35 + 0.65 * liftEnv)).toFixed(3)})`;
+    ctx.shadowBlur = 22;
+    ctx.shadowOffsetX = -6;
+    ctx.shadowOffsetY = 4;
+    ctx.fillStyle = '#ddd6c7';
+    ctx.fillRect(0, 0, w, h);
+    ctx.restore();
+
+    // Clip to actual reflected page polygon and draw warm paper + translucent mirrored ink + UV shading
+    ctx.save();
+    clipPageRectInUV();
+    ctx.fillStyle = '#dfd8c8';
+    ctx.fillRect(0, 0, w, h);
+    ctx.globalAlpha = 0.22;
+    drawPageLocal(frontImg, false);
+    ctx.globalAlpha = 1;
+    // Return to UV space while keeping the exact reflected page polygon clip active
+    ctx.translate(cx, cy);
+    ctx.rotate(tilt);
+    const flapGrad = ctx.createLinearGradient(flapSourceStart, 0, halfU, 0);
+    flapGrad.addColorStop(0, 'rgba(0, 0, 0, 0.28)');
+    flapGrad.addColorStop(0.28, 'rgba(0, 0, 0, 0.06)');
+    flapGrad.addColorStop(0.75, 'rgba(255, 255, 255, 0.08)');
+    flapGrad.addColorStop(1, 'rgba(0, 0, 0, 0.12)');
+    ctx.fillStyle = flapGrad;
+    ctx.fillRect(flapSourceStart - 2, -halfV - 20, halfU - flapSourceStart + 24, halfV * 2 + 40);
+    ctx.restore();
+
+    ctx.restore();
+    ctx.restore();
+  }
+
+  // Layer 6: Curved BACK descending arch of the cylinder (alpha: PI/2 -> PI)
+  const backSteps = 12;
+  for (let i = 0; i < backSteps; i++) {
+    const a0 = halfPi + (i / backSteps) * halfPi;
+    const a1 = halfPi + ((i + 1) / backSteps) * halfPi;
+    const u0 = foldU + R * a0;
+    const u1 = foldU + R * a1;
+    if (u0 > halfU || u1 < -halfU) continue;
+
+    const x0 = foldU + R * Math.sin(a0);
+    const x1 = foldU + R * Math.sin(a1);
+    const du = u1 - u0;
+    const dx = x0 - x1; // x1 < x0 as sin(alpha) decreases from 1 -> 0
+    if (dx < 0.08 || du < 0.08) continue;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(x1 - 0.55, -halfV - 20, dx + 1.1, halfV * 2 + 40);
+    ctx.clip();
+
+    ctx.save();
+    ctx.translate(x0, 0);
+    ctx.scale(-dx / du, 1);
+    ctx.translate(-u0, 0);
+    clipPageRectInUV();
+
+    // Warm paper backside + faint mirrored artwork bleeding through
+    ctx.fillStyle = '#e5dfd1';
+    ctx.fillRect(0, 0, w, h);
+    ctx.globalAlpha = 0.22;
+    drawPageLocal(frontImg, false);
+    ctx.globalAlpha = 1;
+
+    // Rounded cylindrical highlight & inner shadow on the rolling backside
+    const t = (i + 0.5) / backSteps; // 0 at outer crest, 1 at left edge meeting flap
+    const highlight = Math.pow(Math.sin(t * Math.PI), 1.4) * 0.28;
+    const shade = (1 - Math.sin(t * Math.PI)) * 0.26 + t * 0.12;
+    if (highlight > 0.01) {
+      ctx.fillStyle = `rgba(255, 255, 255, ${highlight.toFixed(3)})`;
+      ctx.fillRect(0, 0, w, h);
+    }
+    if (shade > 0.01) {
+      ctx.fillStyle = `rgba(20, 16, 12, ${shade.toFixed(3)})`;
+      ctx.fillRect(0, 0, w, h);
+    }
+
+    ctx.restore();
+    ctx.restore();
+  }
+
+  ctx.restore(); // exit UV space
+  ctx.restore(); // exit RTL/LTR space
+}
+
 export function getReadingProgressMap() {
   try {
     const raw = JSON.parse(localStorage.getItem(PROGRESS_KEY) || '{}') || {};
@@ -689,18 +985,45 @@ export class ComicReader {
     backFace.appendChild(backMirror);
 
     top.append(frontFace, backFace);
-    book.append(under, top);
+
+    const fxCanvas = document.createElement('canvas');
+    fxCanvas.className = 'curl-fx-canvas';
+    fxCanvas.style.cssText =
+      'position:absolute;inset:0;width:100%;height:100%;z-index:6;pointer-events:none;display:none;';
+
+    book.append(under, top, fxCanvas);
 
     this.stage.innerHTML = '';
     this.stage.appendChild(book);
 
-    this.curlNodes = { book, under, underImg, underShadow, top, frontImg, backMirror, sheen };
+    this.curlNodes = { book, under, underImg, underShadow, top, frontImg, backMirror, sheen, fxCanvas };
     return this.curlNodes;
+  }
+
+  _hideCurlFx() {
+    if (!this.curlNodes) return;
+    if (this.curlAnimRaf) {
+      cancelAnimationFrame(this.curlAnimRaf);
+      this.curlAnimRaf = null;
+    }
+    this.curlNodes.fxCanvas.style.display = 'none';
+    this.curlNodes.top.style.opacity = '';
+    this.curlNodes.under.style.opacity = '';
+  }
+
+  _drawCurlFrame(progress, grabY = 0.72) {
+    if (!this.curlNodes) return;
+    const nodes = this.curlNodes;
+    nodes.fxCanvas.style.display = 'block';
+    nodes.top.style.opacity = '0';
+    nodes.under.style.opacity = '0';
+    renderCylindricalPageCurl(nodes.fxCanvas, nodes.frontImg, nodes.underImg, progress, grabY, this.rtl);
   }
 
   _syncCurlState() {
     const total = this.comic.pageCount;
     const nodes = this._ensureCurlStage();
+    this._hideCurlFx();
     this._hideOverlayCards();
     this._updateCounter(`${this.pageIndex + 1} / ${total}`);
 
@@ -734,6 +1057,28 @@ export class ComicReader {
     this._syncCurlState();
   }
 
+  _animateCurlCanvas(fromP, toP, durationMs, grabY, onComplete) {
+    if (this.curlAnimRaf) {
+      cancelAnimationFrame(this.curlAnimRaf);
+      this.curlAnimRaf = null;
+    }
+    const startTime = performance.now();
+    const easeOut = (t) => 1 - Math.pow(1 - t, 2.8);
+
+    const step = (now) => {
+      const raw = Math.min(1, (now - startTime) / Math.max(1, durationMs));
+      const p = fromP + (toP - fromP) * easeOut(raw);
+      this._drawCurlFrame(p, grabY);
+      if (raw < 1) {
+        this.curlAnimRaf = requestAnimationFrame(step);
+      } else {
+        this.curlAnimRaf = null;
+        onComplete();
+      }
+    };
+    this.curlAnimRaf = requestAnimationFrame(step);
+  }
+
   _animateCurlTurn(direction) {
     if (!this.comic) return;
     if (this.isTurning && this.finishTurnNow) this.finishTurnNow(true);
@@ -751,66 +1096,31 @@ export class ComicReader {
     this.isTurning = true;
     haptic(7);
 
-    const hingeDir = this.rtl ? 1 : -1;
-    const durationMs = 340;
-    const easing = 'cubic-bezier(0.22, 0.88, 0.32, 1)';
     let doneCalled = false;
-    let fallbackTimer = null;
-
     const finish = (commit) => {
       if (doneCalled) return;
       doneCalled = true;
-      clearTimeout(fallbackTimer);
-      nodes.top.removeEventListener('transitionend', onEnd);
+      this._hideCurlFx();
       this.finishTurnNow = null;
       this.isTurning = false;
       if (commit) this.pageIndex = targetIdx;
       this._syncCurlState();
     };
-    const onEnd = (ev) => {
-      if (ev.target === nodes.top && ev.propertyName === 'transform') finish(true);
-    };
     this.finishTurnNow = finish;
+
+    const durationMs = 360;
+    const naturalGrabY = 0.72;
 
     if (direction > 0) {
       this._assignImage(nodes.underImg, targetIdx, { showSpinner: false, priority: 'high' });
       nodes.top.classList.add('is-turning');
-      nodes.top.style.transition = `transform ${durationMs}ms ${easing}`;
-      nodes.underShadow.style.transition = `opacity ${durationMs}ms ease-out`;
-      nodes.sheen.style.transition = `opacity ${Math.round(durationMs * 0.65)}ms ease-out`;
-      nodes.top.addEventListener('transitionend', onEnd);
-      requestAnimationFrame(() => {
-        nodes.top.style.transform = `rotateY(${hingeDir * 172}deg)`;
-        nodes.underShadow.style.opacity = '0';
-        nodes.sheen.style.opacity = '0.82';
-      });
-      fallbackTimer = setTimeout(() => finish(true), durationMs + 60);
+      this._animateCurlCanvas(0.01, 1, durationMs, naturalGrabY, () => finish(true));
     } else {
       this._assignImage(nodes.underImg, this.pageIndex, { showSpinner: false, priority: 'high' });
       this._assignImage(nodes.frontImg, targetIdx, { showSpinner: false, priority: 'high' });
       this._assignImage(nodes.backMirror, targetIdx, { showSpinner: false, priority: 'high' });
-
-      nodes.top.style.transition = 'none';
-      nodes.top.style.transform = `rotateY(${hingeDir * 172}deg)`;
-      nodes.underShadow.style.transition = 'none';
-      nodes.underShadow.style.opacity = '0';
-      nodes.sheen.style.transition = 'none';
-      nodes.sheen.style.opacity = '0.82';
       nodes.top.classList.add('is-turning');
-
-      requestAnimationFrame(() => {
-        requestAnimationFrame(() => {
-          if (doneCalled) return;
-          nodes.top.style.transition = `transform ${durationMs}ms ${easing}`;
-          nodes.underShadow.style.transition = `opacity ${durationMs}ms ease-in`;
-          nodes.sheen.style.transition = `opacity ${durationMs}ms ease-in`;
-          nodes.top.addEventListener('transitionend', onEnd);
-          nodes.top.style.transform = 'rotateY(0deg)';
-          nodes.underShadow.style.opacity = '1';
-          nodes.sheen.style.opacity = '0';
-        });
-      });
-      fallbackTimer = setTimeout(() => finish(true), durationMs + 90);
+      this._animateCurlCanvas(0.99, 0, durationMs, naturalGrabY, () => finish(true));
     }
   }
 
@@ -1365,23 +1675,20 @@ export class ComicReader {
         }
 
         if ((d.mode === 'curl-next' || d.mode === 'curl-prev') && this.curlNodes) {
-          const hingeDir = this.rtl ? 1 : -1;
           const w = d.bookWidth;
+          const bookRect = this.curlNodes.book.getBoundingClientRect();
+          const grabY = bookRect.height > 10 ? (d.lastY - bookRect.top) / bookRect.height : 0.72;
+          d.grabY = Math.max(0.14, Math.min(0.86, grabY));
           if (d.mode === 'curl-next') {
             const forwardDx = this.rtl ? Math.max(0, d.dx) : Math.max(0, -d.dx);
-            const p = Math.max(0, Math.min(1, forwardDx / (w * 0.72)));
+            const p = Math.max(0, Math.min(1, forwardDx / (w * 0.76)));
             d.progress = p;
-            this.curlNodes.top.style.transform = `rotateY(${(hingeDir * p * 172).toFixed(1)}deg)`;
-            this.curlNodes.underShadow.style.opacity = (1 - p).toFixed(3);
-            this.curlNodes.sheen.style.opacity = (Math.sin(p * Math.PI) * 0.85).toFixed(3);
+            this._drawCurlFrame(p, d.grabY);
           } else {
             const backDx = this.rtl ? Math.max(0, -d.dx) : Math.max(0, d.dx);
-            const p = Math.max(0, Math.min(1, backDx / (w * 0.72)));
+            const p = Math.max(0, Math.min(1, backDx / (w * 0.76)));
             d.progress = p;
-            const remaining = 1 - p;
-            this.curlNodes.top.style.transform = `rotateY(${(hingeDir * remaining * 172).toFixed(1)}deg)`;
-            this.curlNodes.underShadow.style.opacity = (1 - remaining).toFixed(3);
-            this.curlNodes.sheen.style.opacity = (Math.sin(remaining * Math.PI) * 0.85).toFixed(3);
+            this._drawCurlFrame(1 - p, d.grabY);
           }
         }
       });
@@ -1510,24 +1817,20 @@ export class ComicReader {
       }
 
       if ((d.mode === 'curl-next' || d.mode === 'curl-prev') && this.curlNodes) {
-        const nodes = this.curlNodes;
-        const hingeDir = this.rtl ? 1 : -1;
         const flickForward = this.rtl ? d.velocityX > 7 : d.velocityX < -7;
         const flickBack = this.rtl ? d.velocityX < -7 : d.velocityX > 7;
         const shouldCommit =
           d.mode === 'curl-next' ? d.progress > 0.2 || flickForward : d.progress > 0.2 || flickBack;
 
         const durationMs = 260;
-        const easing = 'cubic-bezier(0.22, 1, 0.36, 1)';
+        const grabY = typeof d.grabY === 'number' ? d.grabY : 0.72;
         this.isTurning = true;
         let done = false;
-        let timer = null;
 
         const finish = (applyCommit) => {
           if (done) return;
           done = true;
-          clearTimeout(timer);
-          nodes.top.removeEventListener('transitionend', onEnd);
+          this._hideCurlFx();
           this.finishTurnNow = null;
           this.isTurning = false;
           if (applyCommit && shouldCommit) {
@@ -1535,40 +1838,18 @@ export class ComicReader {
           }
           this._syncCurlState();
         };
-        const onEnd = (ev) => {
-          if (ev.target === nodes.top && ev.propertyName === 'transform') finish(true);
-        };
         this.finishTurnNow = finish;
 
-        nodes.top.style.transition = `transform ${durationMs}ms ${easing}`;
-        nodes.underShadow.style.transition = `opacity ${durationMs}ms ease-out`;
-        nodes.sheen.style.transition = `opacity ${durationMs}ms ease-out`;
-        nodes.top.addEventListener('transitionend', onEnd);
-
         if (d.mode === 'curl-next') {
-          if (shouldCommit) {
-            haptic(7);
-            nodes.top.style.transform = `rotateY(${hingeDir * 172}deg)`;
-            nodes.underShadow.style.opacity = '0';
-            nodes.sheen.style.opacity = '0';
-          } else {
-            nodes.top.style.transform = 'rotateY(0deg)';
-            nodes.underShadow.style.opacity = '1';
-            nodes.sheen.style.opacity = '0';
-          }
+          if (shouldCommit) haptic(7);
+          const targetP = shouldCommit ? 1 : 0;
+          this._animateCurlCanvas(d.progress, targetP, durationMs, grabY, () => finish(true));
         } else {
-          if (shouldCommit) {
-            haptic(7);
-            nodes.top.style.transform = 'rotateY(0deg)';
-            nodes.underShadow.style.opacity = '1';
-            nodes.sheen.style.opacity = '0';
-          } else {
-            nodes.top.style.transform = `rotateY(${hingeDir * 172}deg)`;
-            nodes.underShadow.style.opacity = '0';
-            nodes.sheen.style.opacity = '0';
-          }
+          if (shouldCommit) haptic(7);
+          const startP = 1 - d.progress;
+          const targetP = shouldCommit ? 0 : 1;
+          this._animateCurlCanvas(startP, targetP, durationMs, grabY, () => finish(true));
         }
-        timer = setTimeout(() => finish(true), durationMs + 50);
       }
     };
 

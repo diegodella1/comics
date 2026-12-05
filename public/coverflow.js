@@ -29,6 +29,8 @@ export class CoverFlow {
     this.lastFrameTime = 0;
 
     this.viewportWidth = viewport?.clientWidth || window.innerWidth || 1000;
+    this.viewportHeight = viewport?.clientHeight || window.innerHeight || 600;
+    this.cardWidth = 0;
 
     this.pointerId = null;
     this.isDragging = false;
@@ -143,6 +145,8 @@ export class CoverFlow {
 
     this.track.appendChild(frag);
     this.viewportWidth = this.viewport.clientWidth || window.innerWidth || 1000;
+    this.viewportHeight = this.viewport.clientHeight || window.innerHeight || 600;
+    this.cardWidth = this.nodes[0]?.offsetWidth || 0;
     this.scrubber.min = '0';
     this.scrubber.max = String(Math.max(0, this.items.length - 1));
     this.scrubber.value = String(this.targetIndex);
@@ -239,11 +243,19 @@ export class CoverFlow {
 
   _renderFrame() {
     const vw = this.viewportWidth || 1000;
-    const isMobile = vw <= 640;
-    const cardW = isMobile ? Math.max(148, Math.min(190, vw * 0.44)) : Math.max(180, Math.min(268, vw * 0.22));
-    const centerGap = cardW * (isMobile ? 0.68 : 0.78);
-    const sideStep = cardW * (isMobile ? 0.30 : 0.35);
-    const maxVisible = isMobile ? 3 : 6;
+    const vh = this.viewportHeight || window.innerHeight || 600;
+    const isPortrait = vh >= vw;
+    const isCompact = vw <= 640;
+    const measuredW = this.cardWidth || this.nodes[0]?.offsetWidth || 0;
+    const cardW =
+      measuredW > 60
+        ? measuredW
+        : isCompact
+          ? Math.max(148, Math.min(190, vw * 0.44))
+          : Math.max(180, Math.min(268, vw * 0.22));
+    const centerGap = cardW * (isPortrait ? 0.68 : 0.78);
+    const sideStep = cardW * (isPortrait ? 0.28 : 0.34);
+    const maxVisible = isCompact ? 3 : isPortrait ? 4 : 7;
 
     for (let i = 0; i < this.nodes.length; i++) {
       const node = this.nodes[i];
@@ -264,14 +276,14 @@ export class CoverFlow {
 
       if (absD <= 1) {
         tx = d * centerGap;
-        tz = (isMobile ? 95 : 150) * (1 - absD) - 55 * absD;
-        ry = -d * (isMobile ? 46 : 52);
-        scale = 1.04 - 0.14 * absD;
+        tz = (isCompact ? 95 : 155) * (1 - absD) - 55 * absD;
+        ry = -d * (isPortrait ? 52 : 56);
+        scale = 1.05 - 0.15 * absD;
       } else {
         tx = sign * (centerGap + (absD - 1) * sideStep);
-        tz = -55 - (absD - 1) * 40;
-        ry = -sign * Math.min(64, (isMobile ? 48 : 52) + (absD - 1) * 3.5);
-        scale = Math.max(0.68, 0.9 - (absD - 1) * 0.055);
+        tz = -55 - (absD - 1) * 42;
+        ry = -sign * Math.min(66, (isPortrait ? 52 : 56) + (absD - 1) * 3.5);
+        scale = Math.max(0.66, 0.9 - (absD - 1) * 0.055);
       }
 
       const opacity = absD > maxVisible - 1 ? Math.max(0, 1 - (absD - (maxVisible - 1)) * 0.65) : 1;
@@ -299,9 +311,11 @@ export class CoverFlow {
 
     if (typeof ResizeObserver !== 'undefined') {
       const ro = new ResizeObserver((entries) => {
-        const w = entries[0]?.contentRect?.width;
-        if (w && w > 0) {
-          this.viewportWidth = w;
+        const rect = entries[0]?.contentRect;
+        if (rect && rect.width > 0) {
+          this.viewportWidth = rect.width;
+          this.viewportHeight = rect.height || window.innerHeight || 600;
+          this.cardWidth = this.nodes[0]?.offsetWidth || 0;
           if (this.items.length) this._renderFrame();
         }
       });
@@ -309,6 +323,8 @@ export class CoverFlow {
     } else {
       window.addEventListener('resize', () => {
         this.viewportWidth = this.viewport.clientWidth || window.innerWidth || 1000;
+        this.viewportHeight = this.viewport.clientHeight || window.innerHeight || 600;
+        this.cardWidth = this.nodes[0]?.offsetWidth || 0;
         if (this.items.length) this._renderFrame();
       });
     }

@@ -19,8 +19,8 @@
     <string name="settings_volume_keys_desc">Vol− avanza · Vol+ retrocede mientras leés</string>
     <string name="settings_keep_screen">Mantener pantalla encendida al leer</string>
     <string name="settings_keep_screen_desc">Evita que la tablet se bloquee en medio de un cómic</string>
-    <string name="settings_immersive">Pantalla completa inmersiva al leer</string>
-    <string name="settings_immersive_desc">Oculta barra de estado y navegación dentro del lector</string>
+    <string name="settings_immersive">Pantalla completa Full-Full (sin menús)</string>
+    <string name="settings_immersive_desc">Oculta barras del sistema y menús; deslizá desde arriba o tocá con 2 dedos para mostrarlos</string>
     <string name="settings_storage_label">Almacenamiento offline en este dispositivo</string>
     <string name="settings_clear_cache">Limpiar caché temporal</string>
     <string name="settings_change_server">Cambiar servidor</string>

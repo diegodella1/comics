@@ -5,8 +5,10 @@ import android.app.AlertDialog
 import android.app.DownloadManager
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Color
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.view.KeyEvent
@@ -107,9 +109,17 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        WindowCompat.setDecorFitsSystemWindows(window, true)
-        window.statusBarColor = Color.parseColor("#0B0A09")
-        window.navigationBarColor = Color.parseColor("#0B0A09")
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+        @Suppress("DEPRECATION")
+        window.statusBarColor = Color.TRANSPARENT
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = Color.TRANSPARENT
 
         setContentView(R.layout.activity_main)
 
@@ -130,6 +140,7 @@ class MainActivity : AppCompatActivity() {
         setupWebView()
         setupOverlays()
         setupBackNavigation()
+        applyReaderWindowModes()
 
         val savedUrl = prefs.serverUrl
         if (savedUrl.isEmpty()) {
@@ -442,6 +453,7 @@ class MainActivity : AppCompatActivity() {
         setupOverlay.visibility = View.GONE
         errorOverlay.visibility = View.GONE
         pageProgress.visibility = View.VISIBLE
+        applyReaderWindowModes()
         val target = if (forceOffline) "$url/?view=offline" else url
         webView.loadUrl(target)
     }
@@ -454,8 +466,9 @@ class MainActivity : AppCompatActivity() {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
 
+        val inOverlay = setupOverlay.visibility == View.VISIBLE || errorOverlay.visibility == View.VISIBLE
         val controller = WindowInsetsControllerCompat(window, window.decorView)
-        if (readerOpen && prefs.immersiveReader) {
+        if (prefs.immersiveReader && !inOverlay) {
             controller.systemBarsBehavior =
                 WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             controller.hide(WindowInsetsCompat.Type.systemBars())
@@ -546,6 +559,10 @@ class MainActivity : AppCompatActivity() {
         switchImmersive.setOnCheckedChangeListener { _, checked ->
             prefs.immersiveReader = checked
             applyReaderWindowModes()
+            webView.evaluateJavascript(
+                "window.__comicsSetFullFull && window.__comicsSetFullFull($checked)",
+                null
+            )
         }
 
         fun refreshStorageText() {
@@ -593,9 +610,27 @@ class MainActivity : AppCompatActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && readerOpen) {
+        if (hasFocus) {
             applyReaderWindowModes()
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        applyReaderWindowModes()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applyReaderWindowModes()
+        val isLandscape = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE
+        webView.postDelayed({
+            applyReaderWindowModes()
+            webView.evaluateJavascript(
+                "window.__comicsOnOrientationChanged && window.__comicsOnOrientationChanged($isLandscape)",
+                null
+            )
+        }, 80L)
     }
 
     override fun onDestroy() {
