@@ -13,10 +13,24 @@
   // 1. Polyfill Cache API on plain HTTP LAN origins so COMICS offline.js works seamlessly
   if (!('caches' in window)) {
     const keyStore = new Set();
+    const lanProgress = new Map();
     const fakeCache = {
       async put(req) {
         const url = typeof req === 'string' ? req : req?.url || '';
-        if (url) keyStore.add(url);
+        if (url) {
+          keyStore.add(url);
+          const m = url.match(/\/api\/comics\/([^/]+)\/pages\/(\d+)/);
+          if (m && m[1]) {
+            const cid = decodeURIComponent(m[1]);
+            const count = (lanProgress.get(cid) || 0) + 1;
+            lanProgress.set(cid, count);
+            try {
+              const idx = JSON.parse(localStorage.getItem('comics_offline_index_v1') || '{}');
+              const title = idx[cid]?.comic?.title || 'Cómic';
+              nativeBridge.notifyOfflineProgress?.(cid, title, count, 0, Math.min(95, count));
+            } catch {}
+          }
+        }
       },
       async match() {
         return undefined;
@@ -54,17 +68,48 @@
     } catch {}
   }
 
-  // 2. Mirror offline deletion & cancellation from HTTPS Service Worker to native Android storage
+  // 2. Mirror offline download progress, completion & deletion to native Android notifications & storage
+  const offlineTitleMap = new Map();
   if (typeof ServiceWorker !== 'undefined' && ServiceWorker.prototype && ServiceWorker.prototype.postMessage) {
     const origPostMessage = ServiceWorker.prototype.postMessage;
     ServiceWorker.prototype.postMessage = function (msg, transfer) {
       try {
-        if (msg && (msg.type === 'REMOVE_OFFLINE' || msg.type === 'CANCEL_DOWNLOAD') && msg.comicId) {
-          nativeBridge.deleteOfflineComic(String(msg.comicId));
+        if (msg && msg.type === 'DOWNLOAD_COMIC' && msg.comic && msg.comic.id) {
+          const cid = String(msg.comic.id);
+          const title = String(msg.comic.title || 'Cómic');
+          offlineTitleMap.set(cid, title);
+          nativeBridge.notifyOfflineProgress?.(cid, title, 0, Number(msg.comic.pageCount || 1), 1);
+        } else if (msg && (msg.type === 'REMOVE_OFFLINE' || msg.type === 'CANCEL_DOWNLOAD') && msg.comicId) {
+          const cid = String(msg.comicId);
+          nativeBridge.deleteOfflineComic(cid);
+          nativeBridge.notifyOfflineCancelled?.(cid);
         }
       } catch {}
       return origPostMessage.call(this, msg, transfer);
     };
+  }
+
+  if (navigator.serviceWorker && typeof navigator.serviceWorker.addEventListener === 'function') {
+    navigator.serviceWorker.addEventListener('message', (e) => {
+      const msg = e?.data;
+      if (!msg || !msg.type || !msg.comicId) return;
+      const cid = String(msg.comicId);
+      const title = String(msg.comic?.title || offlineTitleMap.get(cid) || 'Cómic');
+      try {
+        if (msg.type === 'PROGRESS') {
+          const total = Math.max(1, Number(msg.total || 1));
+          const done = Number(msg.done || 0);
+          const pct = Math.min(99, Math.round((done / total) * 100));
+          nativeBridge.notifyOfflineProgress?.(cid, title, done, total, pct);
+        } else if (msg.type === 'DONE' || msg.type === 'BG_FETCH_DONE') {
+          nativeBridge.notifyOfflineDone?.(cid, title);
+        } else if (msg.type === 'ERROR') {
+          nativeBridge.notifyOfflineError?.(cid, title, String(msg.error || 'Error de descarga'));
+        } else if (msg.type === 'CANCELLED' || msg.type === 'REMOVED') {
+          nativeBridge.notifyOfflineCancelled?.(cid);
+        }
+      } catch {}
+    });
   }
 
   // 3. Provide accurate Android disk estimate to offline view

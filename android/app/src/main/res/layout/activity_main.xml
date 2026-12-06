@@ -287,4 +287,71 @@
         </LinearLayout>
     </FrameLayout>
 
+    <!-- ANIMATED EDITORIAL SPLASH OVERLAY -->
+    <FrameLayout
+        android:id="@+id/splashOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="@drawable/bg_splash_radial"
+        android:clickable="true"
+        android:focusable="true">
+
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
+            android:gravity="center_horizontal"
+            android:orientation="vertical"
+            android:padding="32dp">
+
+            <ImageView
+                android:id="@+id/splashEmblem"
+                android:layout_width="148dp"
+                android:layout_height="148dp"
+                android:contentDescription="@string/app_name"
+                android:scaleType="fitCenter"
+                android:src="@drawable/splash_emblem" />
+
+            <LinearLayout
+                android:id="@+id/splashTitleGroup"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="14dp"
+                android:gravity="center_horizontal"
+                android:orientation="vertical">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:fontFamily="sans-serif-black"
+                    android:letterSpacing="0.22"
+                    android:text="@string/app_name"
+                    android:textColor="@color/ink_primary"
+                    android:textSize="30sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="5dp"
+                    android:fontFamily="monospace"
+                    android:letterSpacing="0.28"
+                    android:text="BÓVEDA GRÁFICA"
+                    android:textColor="@color/accent_gold"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <ProgressBar
+                android:id="@+id/splashProgress"
+                style="?android:attr/progressBarStyleHorizontal"
+                android:layout_width="132dp"
+                android:layout_height="3dp"
+                android:layout_marginTop="28dp"
+                android:indeterminate="true"
+                android:indeterminateTint="@color/accent_red"
+                android:progressBackgroundTint="#22FFFFFF" />
+        </LinearLayout>
+    </FrameLayout>
+
 </FrameLayout>

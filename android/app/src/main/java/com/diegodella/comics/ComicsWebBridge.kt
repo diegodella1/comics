@@ -12,8 +12,10 @@ class ComicsWebBridge(
     private val context: Context,
     private val prefs: Prefs,
     private val offlineStore: OfflineStore,
+    private val notifications: OfflineNotificationHelper,
     private val onReaderStateChangedCallback: (Boolean) -> Unit,
     private val onOpenSettingsCallback: () -> Unit,
+    private val onEnsureNotificationPermission: () -> Unit,
 ) {
     @JavascriptInterface
     fun isNativeApp(): Boolean = true
@@ -35,11 +37,33 @@ class ComicsWebBridge(
     }
 
     @JavascriptInterface
+    fun notifyOfflineProgress(comicId: String, title: String, done: Int, total: Int, pct: Int) {
+        onEnsureNotificationPermission()
+        notifications.showOfflineProgress(comicId, title, done, total, pct)
+    }
+
+    @JavascriptInterface
+    fun notifyOfflineDone(comicId: String, title: String) {
+        notifications.showOfflineComplete(comicId, title)
+    }
+
+    @JavascriptInterface
+    fun notifyOfflineError(comicId: String, title: String, error: String) {
+        notifications.showOfflineError(comicId, title, error)
+    }
+
+    @JavascriptInterface
+    fun notifyOfflineCancelled(comicId: String) {
+        notifications.cancelOffline(comicId)
+    }
+
+    @JavascriptInterface
     fun deleteOfflineComic(comicId: String) {
         val origin = prefs.serverUrl
         if (origin.isNotEmpty() && comicId.isNotBlank()) {
             offlineStore.deleteOfflineComic(origin, comicId)
         }
+        notifications.cancelOffline(comicId)
     }
 
     @JavascriptInterface

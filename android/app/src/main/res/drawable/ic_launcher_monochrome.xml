@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Minimalist open graphic novel silhouette for Material You / LineageOS themed icons -->
+    <group
+        android:translateX="22"
+        android:translateY="26"
+        android:scaleX="0.60"
+        android:scaleY="0.60">
+        <!-- Left cover & fanning pages -->
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M54,22 C43,12 24,10 8,16 L8,74 C24,68 43,70 54,80 Z" />
+        <!-- Right cover & fanning pages -->
+        <path
+            android:fillColor="#FFFFFF"
+            android:fillAlpha="0.88"
+            android:pathData="M54,22 C65,12 84,10 100,16 L100,74 C84,68 65,70 54,80 Z" />
+        <!-- Sculpted hardcover spine base -->
+        <path
+            android:fillColor="#FFFFFF"
+            android:fillAlpha="0.65"
+            android:pathData="M6,79 C23,73 42,76 54,86 C66,76 85,73 102,79 L102,86 C85,80 66,83 54,93 C42,83 23,80 6,86 Z" />
+    </group>
+</vector>

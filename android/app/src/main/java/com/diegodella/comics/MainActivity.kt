@@ -1,10 +1,12 @@
 package com.diegodella.comics
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.AlertDialog
 import android.app.DownloadManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.net.Uri
@@ -14,6 +16,7 @@ import android.os.Environment
 import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
 import android.webkit.CookieManager
 import android.webkit.URLUtil
@@ -25,6 +28,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.widget.Button
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
@@ -32,6 +36,8 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -55,10 +61,16 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var prefs: Prefs
     private lateinit var offlineStore: OfflineStore
+    private lateinit var notifications: OfflineNotificationHelper
+    private lateinit var comicUploader: NativeComicUploader
     private lateinit var webView: WebView
     private lateinit var pageProgress: ProgressBar
     private lateinit var setupOverlay: View
     private lateinit var errorOverlay: View
+    private lateinit var splashOverlay: View
+    private lateinit var splashEmblem: ImageView
+    private lateinit var splashTitleGroup: View
+    private lateinit var splashProgress: View
     private lateinit var serverUrlInput: EditText
     private lateinit var setupStatusText: TextView
     private lateinit var setupOfflineBtn: Button
@@ -74,6 +86,13 @@ class MainActivity : AppCompatActivity() {
     private var forcedOfflineMode = false
     private var documentStartSupported = false
     private var lastBackPressMs = 0L
+    private var splashShownAtMs = 0L
+    private var splashDismissed = false
+    private var askedNotifPerm = false
+
+    private val notifPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { /* optional permission */ }
 
     private val bridgeScript: String by lazy {
         assets.open("android-bridge.js").bufferedReader().use { it.readText() }
@@ -108,6 +127,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        installSplashScreen()
         super.onCreate(savedInstanceState)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -125,11 +145,17 @@ class MainActivity : AppCompatActivity() {
 
         prefs = Prefs(this)
         offlineStore = OfflineStore(this)
+        notifications = OfflineNotificationHelper(this)
+        comicUploader = NativeComicUploader(this, notifications)
 
         webView = findViewById(R.id.webView)
         pageProgress = findViewById(R.id.pageProgress)
         setupOverlay = findViewById(R.id.setupOverlay)
         errorOverlay = findViewById(R.id.errorOverlay)
+        splashOverlay = findViewById(R.id.splashOverlay)
+        splashEmblem = findViewById(R.id.splashEmblem)
+        splashTitleGroup = findViewById(R.id.splashTitleGroup)
+        splashProgress = findViewById(R.id.splashProgress)
         serverUrlInput = findViewById(R.id.serverUrlInput)
         setupStatusText = findViewById(R.id.setupStatusText)
         setupOfflineBtn = findViewById(R.id.setupOfflineBtn)
@@ -137,16 +163,188 @@ class MainActivity : AppCompatActivity() {
         recentServersList = findViewById(R.id.recentServersList)
         errorDetailText = findViewById(R.id.errorDetailText)
 
+        startEditorialSplashAnimation()
         setupWebView()
         setupOverlays()
         setupBackNavigation()
         applyReaderWindowModes()
 
         val savedUrl = prefs.serverUrl
+        val routeOverride = extractShortcutRoute(intent)
         if (savedUrl.isEmpty()) {
+            dismissSplash(immediate = true)
             showSetupOverlay()
         } else {
-            loadServer(savedUrl, forceOffline = false)
+            loadServer(savedUrl, forceOffline = false, routeOverride = routeOverride)
+            handleIncomingShareOrViewIntent(intent)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val savedUrl = prefs.serverUrl
+        if (savedUrl.isEmpty()) {
+            showSetupOverlay()
+            return
+        }
+        val route = extractShortcutRoute(intent)
+        if (!route.isNullOrEmpty()) {
+            loadServer(savedUrl, forceOffline = false, routeOverride = route)
+        }
+        handleIncomingShareOrViewIntent(intent)
+    }
+
+    private fun startEditorialSplashAnimation() {
+        splashShownAtMs = System.currentTimeMillis()
+        splashDismissed = false
+        splashOverlay.visibility = View.VISIBLE
+        splashOverlay.alpha = 1f
+
+        splashEmblem.alpha = 0f
+        splashEmblem.scaleX = 0.78f
+        splashEmblem.scaleY = 0.78f
+        splashEmblem.translationY = 24f
+
+        splashTitleGroup.alpha = 0f
+        splashTitleGroup.translationY = 18f
+
+        splashProgress.alpha = 0f
+
+        val ease = DecelerateInterpolator(2.2f)
+        splashEmblem.animate()
+            .alpha(1f)
+            .scaleX(1f)
+            .scaleY(1f)
+            .translationY(0f)
+            .setDuration(520L)
+            .setInterpolator(ease)
+            .start()
+
+        splashTitleGroup.animate()
+            .alpha(1f)
+            .translationY(0f)
+            .setStartDelay(160L)
+            .setDuration(440L)
+            .setInterpolator(ease)
+            .start()
+
+        splashProgress.animate()
+            .alpha(0.9f)
+            .setStartDelay(320L)
+            .setDuration(300L)
+            .start()
+
+        // Safety cap so splash never hangs even on a slow network
+        splashOverlay.postDelayed({ dismissSplash(immediate = false) }, 2600L)
+    }
+
+    private fun dismissSplash(immediate: Boolean = false) {
+        if (splashDismissed) return
+        if (immediate) {
+            splashDismissed = true
+            splashOverlay.visibility = View.GONE
+            return
+        }
+        val elapsed = System.currentTimeMillis() - splashShownAtMs
+        val minDisplayMs = 880L
+        val delay = (minDisplayMs - elapsed).coerceAtLeast(0L)
+        splashOverlay.postDelayed({
+            if (splashDismissed) return@postDelayed
+            splashDismissed = true
+            splashOverlay.animate()
+                .alpha(0f)
+                .scaleX(1.04f)
+                .scaleY(1.04f)
+                .setDuration(320L)
+                .setInterpolator(DecelerateInterpolator())
+                .withEndAction {
+                    splashOverlay.visibility = View.GONE
+                    splashOverlay.scaleX = 1f
+                    splashOverlay.scaleY = 1f
+                }
+                .start()
+        }, delay)
+    }
+
+    private fun ensureNotificationPermission() {
+        if (askedNotifPerm) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                askedNotifPerm = true
+                runOnUiThread {
+                    notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            }
+        }
+    }
+
+    private fun extractShortcutRoute(intent: Intent?): String? {
+        if (intent == null) return null
+        if (intent.action == OfflineNotificationHelper.ACTION_OPEN_ROUTE) {
+            return intent.getStringExtra(OfflineNotificationHelper.EXTRA_ROUTE)
+        }
+        return null
+    }
+
+    private fun handleIncomingShareOrViewIntent(intent: Intent?) {
+        if (intent == null) return
+        val uris = mutableListOf<Uri>()
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                @Suppress("DEPRECATION")
+                val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                if (uri != null) uris.add(uri)
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                @Suppress("DEPRECATION")
+                val list = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+                }
+                if (list != null) uris.addAll(list)
+            }
+            Intent.ACTION_VIEW -> {
+                val uri = intent.data
+                if (uri != null && (uri.scheme == "content" || uri.scheme == "file")) {
+                    uris.add(uri)
+                }
+            }
+        }
+        if (uris.isEmpty()) return
+
+        val serverUrl = prefs.serverUrl
+        if (serverUrl.isEmpty()) {
+            Toast.makeText(this, "Configurá primero tu servidor COMICS para subir archivos.", Toast.LENGTH_LONG).show()
+            return
+        }
+
+        ensureNotificationPermission()
+        Toast.makeText(
+            this,
+            if (uris.size == 1) "Subiendo cómic a tu servidor COMICS..." else "Subiendo ${uris.size} cómics a tu servidor...",
+            Toast.LENGTH_SHORT
+        ).show()
+
+        uiScope.launch {
+            var anySuccess = false
+            for (uri in uris) {
+                val res = withContext(Dispatchers.IO) {
+                    comicUploader.uploadUri(serverUrl, uri)
+                }
+                if (res.success) anySuccess = true
+                Toast.makeText(this@MainActivity, res.message, Toast.LENGTH_LONG).show()
+            }
+            if (anySuccess) {
+                webView.reload()
+            }
         }
     }
 
@@ -179,6 +377,7 @@ class MainActivity : AppCompatActivity() {
             context = this,
             prefs = prefs,
             offlineStore = offlineStore,
+            notifications = notifications,
             onReaderStateChangedCallback = { isOpen ->
                 runOnUiThread {
                     readerOpen = isOpen
@@ -187,6 +386,9 @@ class MainActivity : AppCompatActivity() {
             },
             onOpenSettingsCallback = {
                 runOnUiThread { showSettingsDialog() }
+            },
+            onEnsureNotificationPermission = {
+                ensureNotificationPermission()
             },
         )
         webView.addJavascriptInterface(bridge, "ComicsNative")
@@ -206,10 +408,12 @@ class MainActivity : AppCompatActivity() {
             onMainPageLoaded = {
                 runOnUiThread {
                     pageProgress.visibility = View.GONE
+                    dismissSplash(immediate = false)
                 }
             },
             onMainFrameError = { desc ->
                 runOnUiThread {
+                    dismissSplash(immediate = true)
                     if (!forcedOfflineMode && offlineStore.hasOfflineComics(prefs.serverUrl)) {
                         // Automatically fall back to offline reader if comics are stored locally
                         Toast.makeText(
@@ -448,13 +652,17 @@ class MainActivity : AppCompatActivity() {
         errorDetailText.text = "${prefs.serverUrl}\n\nDetalle: $detail"
     }
 
-    private fun loadServer(url: String, forceOffline: Boolean) {
+    private fun loadServer(url: String, forceOffline: Boolean, routeOverride: String? = null) {
         forcedOfflineMode = forceOffline
         setupOverlay.visibility = View.GONE
         errorOverlay.visibility = View.GONE
         pageProgress.visibility = View.VISIBLE
         applyReaderWindowModes()
-        val target = if (forceOffline) "$url/?view=offline" else url
+        val target = when {
+            !routeOverride.isNullOrEmpty() -> "$url$routeOverride"
+            forceOffline -> "$url/?view=offline"
+            else -> url
+        }
         webView.loadUrl(target)
     }
 

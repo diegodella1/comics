@@ -28,4 +28,10 @@
     <string name="settings_reload">Recargar app</string>
     <string name="settings_close">Cerrar</string>
     <string name="back_exit_hint">Tocá atrás de nuevo para salir</string>
+    <string name="shortcut_coverflow_short">CoverFlow</string>
+    <string name="shortcut_coverflow_long">Abrir CoverFlow 3D</string>
+    <string name="shortcut_offline_short">Offline</string>
+    <string name="shortcut_offline_long">Mis cómics offline</string>
+    <string name="shortcut_library_short">Biblioteca</string>
+    <string name="shortcut_library_long">Abrir biblioteca</string>
 </resources>
