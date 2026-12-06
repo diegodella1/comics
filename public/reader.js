@@ -45,12 +45,72 @@ function drawContainedImage(ctx, img, w, h) {
 }
 
 /**
- * Real cylindrical bending 3D paper curl renderer (60/120fps GPU-composited Canvas 2D).
- * Renders a flexible curved sheet rolling over a tilted cylinder with glossy specular sheen,
- * translucent mirrored printed backside, and dynamic cast shadows onto the next page.
+ * High-FPS cylindrical bending 3D paper curl renderer (60/120fps GPU-composited Canvas 2D).
+ * Pre-rasterizes front, under, and translucent paper backside buffers once per turn, uses 8+8
+ * cylindrical strips and gradient shadows (zero software shadowBlur) for <3ms frame times.
  */
+function ensureCurlBuffers(canvas, frontImg, underImg, w, h, dpr, rtl) {
+  let cache = canvas._curlCache;
+  if (!cache) {
+    cache = {
+      front: document.createElement('canvas'),
+      under: document.createElement('canvas'),
+      back: document.createElement('canvas'),
+      frontKey: '',
+      underKey: '',
+      w: 0,
+      h: 0,
+      rtl: false,
+    };
+    canvas._curlCache = cache;
+  }
+
+  const maxDim = 1280;
+  const scale = Math.min(dpr, maxDim / Math.max(w, h, 1));
+  const bw = Math.max(1, Math.round(w * scale));
+  const bh = Math.max(1, Math.round(h * scale));
+
+  const fKey = frontImg && frontImg.complete && frontImg.naturalWidth ? `${frontImg.src}|${frontImg.naturalWidth}` : '';
+  const uKey = underImg && underImg.complete && underImg.naturalWidth ? `${underImg.src}|${underImg.naturalWidth}` : '';
+  const sizeChanged = cache.w !== bw || cache.h !== bh || cache.rtl !== Boolean(rtl);
+
+  const bakePage = (buf, img, fillColor, alpha) => {
+    buf.width = bw;
+    buf.height = bh;
+    const bctx = buf.getContext('2d', { alpha: false });
+    if (!bctx) return;
+    bctx.fillStyle = fillColor;
+    bctx.fillRect(0, 0, bw, bh);
+    if (img && img.complete && img.naturalWidth) {
+      bctx.save();
+      if (rtl) {
+        bctx.translate(bw, 0);
+        bctx.scale(-1, 1);
+      }
+      if (alpha < 1) bctx.globalAlpha = alpha;
+      drawContainedImage(bctx, img, bw, bh);
+      bctx.restore();
+    }
+  };
+
+  if (sizeChanged || cache.frontKey !== fKey) {
+    bakePage(cache.front, frontImg, '#141210', 1);
+    bakePage(cache.back, frontImg, '#e2dacb', 0.22);
+    cache.frontKey = fKey;
+  }
+  if (sizeChanged || cache.underKey !== uKey) {
+    bakePage(cache.under, underImg, '#0c0b0a', 1);
+    cache.underKey = uKey;
+  }
+
+  cache.w = bw;
+  cache.h = bh;
+  cache.rtl = Boolean(rtl);
+  return cache;
+}
+
 function renderCylindricalPageCurl(canvas, frontImg, underImg, progress, grabY = 0.72, rtl = false) {
-  const ctx = canvas.getContext('2d');
+  const ctx = canvas.getContext('2d', { alpha: false });
   if (!ctx) return;
 
   const rect = canvas.getBoundingClientRect();
@@ -58,7 +118,7 @@ function renderCylindricalPageCurl(canvas, frontImg, underImg, progress, grabY =
   const h = rect.height;
   if (w < 8 || h < 8) return;
 
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
   const bw = Math.max(1, Math.round(w * dpr));
   const bh = Math.max(1, Math.round(h * dpr));
   if (canvas.width !== bw || canvas.height !== bh) {
@@ -66,23 +126,11 @@ function renderCylindricalPageCurl(canvas, frontImg, underImg, progress, grabY =
     canvas.height = bh;
   }
 
+  const buffers = ensureCurlBuffers(canvas, frontImg, underImg, w, h, dpr, rtl);
   const p = Math.max(0, Math.min(1, progress));
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, w, h);
-
-  const drawPageLocal = (img, mirror) => {
-    const flip = Boolean(mirror) !== Boolean(rtl);
-    ctx.save();
-    if (flip) {
-      ctx.translate(w, 0);
-      ctx.scale(-1, 1);
-    }
-    drawContainedImage(ctx, img, w, h);
-    ctx.restore();
-  };
 
   // Canonical LTR space: turning edge on right (x = w), spine on left (x = 0).
-  // For RTL manga, mirror the canvas geometry so turning edge is visually on left.
   ctx.save();
   if (rtl) {
     ctx.translate(w, 0);
@@ -90,18 +138,14 @@ function renderCylindricalPageCurl(canvas, frontImg, underImg, progress, grabY =
   }
 
   // Layer 1: Next page underneath
-  ctx.fillStyle = '#0c0b0a';
-  ctx.fillRect(0, 0, w, h);
-  if (underImg && underImg.complete && underImg.naturalWidth) {
-    drawPageLocal(underImg, false);
-  }
+  ctx.drawImage(buffers.under, 0, 0, w, h);
 
   if (p >= 0.999) {
     ctx.restore();
     return;
   }
   if (p <= 0.001) {
-    drawPageLocal(frontImg, false);
+    ctx.drawImage(buffers.front, 0, 0, w, h);
     ctx.restore();
     return;
   }
@@ -118,14 +162,6 @@ function renderCylindricalPageCurl(canvas, frontImg, underImg, progress, grabY =
   const halfV = cx * Math.abs(sinT) + cy * Math.abs(cosT);
   const R = w * (0.085 + 0.085 * liftEnv);
   const foldU = halfU - p * (2 * halfU + Math.PI * R * 0.48);
-
-  const drawFrontInUV = () => {
-    ctx.save();
-    ctx.rotate(-tilt);
-    ctx.translate(-cx, -cy);
-    drawPageLocal(frontImg, false);
-    ctx.restore();
-  };
 
   const clipPageRectInUV = () => {
     ctx.rotate(-tilt);
@@ -157,7 +193,11 @@ function renderCylindricalPageCurl(canvas, frontImg, underImg, progress, grabY =
     ctx.beginPath();
     ctx.rect(-halfU - 20, -halfV - 20, foldU - (-halfU - 20) + 0.6, halfV * 2 + 40);
     ctx.clip();
-    drawFrontInUV();
+    ctx.save();
+    ctx.rotate(-tilt);
+    ctx.translate(-cx, -cy);
+    ctx.drawImage(buffers.front, 0, 0, w, h);
+    ctx.restore();
 
     // Subtle concave shadow leading into the cylinder bend
     const creaseW = R * 0.48;
@@ -169,12 +209,12 @@ function renderCylindricalPageCurl(canvas, frontImg, underImg, progress, grabY =
     ctx.restore();
   }
 
-  // Layer 4: Curved FRONT ascending arch (alpha: 0 -> PI/2)
-  const frontSteps = 12;
+  // Layer 4: Curved FRONT ascending arch (alpha: 0 -> PI/2, 8 fast pre-baked strips)
+  const steps = 8;
   const halfPi = Math.PI * 0.5;
-  for (let i = 0; i < frontSteps; i++) {
-    const a0 = (i / frontSteps) * halfPi;
-    const a1 = ((i + 1) / frontSteps) * halfPi;
+  for (let i = 0; i < steps; i++) {
+    const a0 = (i / steps) * halfPi;
+    const a1 = ((i + 1) / steps) * halfPi;
     const u0 = foldU + R * a0;
     const u1 = foldU + R * a1;
     if (u0 > halfU || u1 < -halfU) continue;
@@ -187,7 +227,7 @@ function renderCylindricalPageCurl(canvas, frontImg, underImg, progress, grabY =
 
     ctx.save();
     ctx.beginPath();
-    ctx.rect(x0 - 0.35, -halfV - 20, dx + 1.0, halfV * 2 + 40);
+    ctx.rect(x0 - 0.4, -halfV - 20, dx + 1.1, halfV * 2 + 40);
     ctx.clip();
 
     ctx.save();
@@ -195,30 +235,38 @@ function renderCylindricalPageCurl(canvas, frontImg, underImg, progress, grabY =
     ctx.scale(dx / du, 1);
     ctx.translate(-u0, 0);
     clipPageRectInUV();
-    ctx.fillStyle = '#141210';
-    ctx.fillRect(0, 0, w, h);
-    drawPageLocal(frontImg, false);
+    ctx.drawImage(buffers.front, 0, 0, w, h);
 
-    // Cylindrical lighting on front arch (concave shade -> glossy highlight -> crest shade)
     const midA = (a0 + a1) * 0.5;
     const spec = Math.pow(Math.sin(midA * 1.12), 2.2) * 0.22;
-    const rimDark = Math.pow(midA / halfPi, 3.0) * 0.24;
-    const baseDark = Math.pow(1 - midA / halfPi, 2.2) * 0.14;
+    const shade = Math.pow(midA / halfPi, 3.0) * 0.24 + Math.pow(1 - midA / halfPi, 2.2) * 0.14;
     if (spec > 0.01) {
       ctx.fillStyle = `rgba(255, 252, 244, ${spec.toFixed(3)})`;
       ctx.fillRect(0, 0, w, h);
     }
-    if (rimDark + baseDark > 0.01) {
-      ctx.fillStyle = `rgba(0, 0, 0, ${(rimDark + baseDark).toFixed(3)})`;
+    if (shade > 0.01) {
+      ctx.fillStyle = `rgba(0, 0, 0, ${shade.toFixed(3)})`;
       ctx.fillRect(0, 0, w, h);
     }
     ctx.restore();
     ctx.restore();
   }
 
-  // Layer 5: Curled-over flat backside flap (u > foldU + PI * R), reflected over foldU
+  // Layer 5: Curled-over flat backside flap (u > foldU + PI * R), zero software shadowBlur
   const flapSourceStart = foldU + Math.PI * R;
   if (flapSourceStart < halfU) {
+    const flapOuterEdgeX = 2 * foldU + Math.PI * R - halfU;
+
+    // Fast gradient drop shadow cast to the left of the curled flap (replaces costly shadowBlur)
+    const flapShadowW = R * (0.95 + 0.55 * liftEnv);
+    if (flapShadowW > 2) {
+      const fsh = ctx.createLinearGradient(flapOuterEdgeX - flapShadowW, 0, flapOuterEdgeX + 2, 0);
+      fsh.addColorStop(0, 'rgba(0, 0, 0, 0)');
+      fsh.addColorStop(1, `rgba(0, 0, 0, ${(0.36 * (0.35 + 0.65 * liftEnv)).toFixed(3)})`);
+      ctx.fillStyle = fsh;
+      ctx.fillRect(flapOuterEdgeX - flapShadowW, -halfV - 20, flapShadowW + 4, halfV * 2 + 40);
+    }
+
     ctx.save();
     ctx.beginPath();
     ctx.rect(-halfU * 3 - 40, -halfV - 20, foldU - (-halfU * 3 - 40) + 0.8, halfV * 2 + 40);
@@ -228,34 +276,16 @@ function renderCylindricalPageCurl(canvas, frontImg, underImg, progress, grabY =
     ctx.translate(2 * foldU + Math.PI * R, 0);
     ctx.scale(-1, 1);
 
-    // Cast soft shadow under the curled flap onto the flat left half
-    ctx.save();
-    ctx.rotate(-tilt);
-    ctx.translate(-cx, -cy);
-    ctx.shadowColor = `rgba(0, 0, 0, ${(0.42 * (0.35 + 0.65 * liftEnv)).toFixed(3)})`;
-    ctx.shadowBlur = 22;
-    ctx.shadowOffsetX = -6;
-    ctx.shadowOffsetY = 4;
-    ctx.fillStyle = '#ddd6c7';
-    ctx.fillRect(0, 0, w, h);
-    ctx.restore();
-
-    // Clip to actual reflected page polygon and draw warm paper + translucent mirrored ink + UV shading
     ctx.save();
     clipPageRectInUV();
-    ctx.fillStyle = '#dfd8c8';
-    ctx.fillRect(0, 0, w, h);
-    ctx.globalAlpha = 0.22;
-    drawPageLocal(frontImg, false);
-    ctx.globalAlpha = 1;
-    // Return to UV space while keeping the exact reflected page polygon clip active
+    ctx.drawImage(buffers.back, 0, 0, w, h);
     ctx.translate(cx, cy);
     ctx.rotate(tilt);
     const flapGrad = ctx.createLinearGradient(flapSourceStart, 0, halfU, 0);
     flapGrad.addColorStop(0, 'rgba(0, 0, 0, 0.28)');
     flapGrad.addColorStop(0.28, 'rgba(0, 0, 0, 0.06)');
     flapGrad.addColorStop(0.75, 'rgba(255, 255, 255, 0.08)');
-    flapGrad.addColorStop(1, 'rgba(0, 0, 0, 0.12)');
+    flapGrad.addColorStop(1, 'rgba(0, 0, 0, 0.14)');
     ctx.fillStyle = flapGrad;
     ctx.fillRect(flapSourceStart - 2, -halfV - 20, halfU - flapSourceStart + 24, halfV * 2 + 40);
     ctx.restore();
@@ -264,11 +294,10 @@ function renderCylindricalPageCurl(canvas, frontImg, underImg, progress, grabY =
     ctx.restore();
   }
 
-  // Layer 6: Curved BACK descending arch of the cylinder (alpha: PI/2 -> PI)
-  const backSteps = 12;
-  for (let i = 0; i < backSteps; i++) {
-    const a0 = halfPi + (i / backSteps) * halfPi;
-    const a1 = halfPi + ((i + 1) / backSteps) * halfPi;
+  // Layer 6: Curved BACK descending arch of the cylinder (alpha: PI/2 -> PI, 8 pre-baked strips)
+  for (let i = 0; i < steps; i++) {
+    const a0 = halfPi + (i / steps) * halfPi;
+    const a1 = halfPi + ((i + 1) / steps) * halfPi;
     const u0 = foldU + R * a0;
     const u1 = foldU + R * a1;
     if (u0 > halfU || u1 < -halfU) continue;
@@ -276,12 +305,12 @@ function renderCylindricalPageCurl(canvas, frontImg, underImg, progress, grabY =
     const x0 = foldU + R * Math.sin(a0);
     const x1 = foldU + R * Math.sin(a1);
     const du = u1 - u0;
-    const dx = x0 - x1; // x1 < x0 as sin(alpha) decreases from 1 -> 0
+    const dx = x0 - x1;
     if (dx < 0.08 || du < 0.08) continue;
 
     ctx.save();
     ctx.beginPath();
-    ctx.rect(x1 - 0.55, -halfV - 20, dx + 1.1, halfV * 2 + 40);
+    ctx.rect(x1 - 0.6, -halfV - 20, dx + 1.2, halfV * 2 + 40);
     ctx.clip();
 
     ctx.save();
@@ -289,16 +318,9 @@ function renderCylindricalPageCurl(canvas, frontImg, underImg, progress, grabY =
     ctx.scale(-dx / du, 1);
     ctx.translate(-u0, 0);
     clipPageRectInUV();
+    ctx.drawImage(buffers.back, 0, 0, w, h);
 
-    // Warm paper backside + faint mirrored artwork bleeding through
-    ctx.fillStyle = '#e5dfd1';
-    ctx.fillRect(0, 0, w, h);
-    ctx.globalAlpha = 0.22;
-    drawPageLocal(frontImg, false);
-    ctx.globalAlpha = 1;
-
-    // Rounded cylindrical highlight & inner shadow on the rolling backside
-    const t = (i + 0.5) / backSteps; // 0 at outer crest, 1 at left edge meeting flap
+    const t = (i + 0.5) / steps;
     const highlight = Math.pow(Math.sin(t * Math.PI), 1.4) * 0.28;
     const shade = (1 - Math.sin(t * Math.PI)) * 0.26 + t * 0.12;
     if (highlight > 0.01) {

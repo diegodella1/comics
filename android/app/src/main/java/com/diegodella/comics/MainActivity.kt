@@ -13,6 +13,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.provider.Settings
 import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
@@ -38,6 +39,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -52,10 +54,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
-import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity() {
 
@@ -98,11 +98,7 @@ class MainActivity : AppCompatActivity() {
         assets.open("android-bridge.js").bufferedReader().use { it.readText() }
     }
 
-    private val probeClient = OkHttpClient.Builder()
-        .connectTimeout(7, TimeUnit.SECONDS)
-        .readTimeout(10, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .build()
+    private var customBrightness: Float = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -166,6 +162,7 @@ class MainActivity : AppCompatActivity() {
         startEditorialSplashAnimation()
         setupWebView()
         setupOverlays()
+        setupOverlayInsets()
         setupBackNavigation()
         applyReaderWindowModes()
 
@@ -247,7 +244,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val elapsed = System.currentTimeMillis() - splashShownAtMs
-        val minDisplayMs = 880L
+        val minDisplayMs = 450L
         val delay = (minDisplayMs - elapsed).coerceAtLeast(0L)
         splashOverlay.postDelayed({
             if (splashDismissed) return@postDelayed
@@ -378,9 +375,17 @@ class MainActivity : AppCompatActivity() {
             prefs = prefs,
             offlineStore = offlineStore,
             notifications = notifications,
+            onAppReadyCallback = {
+                runOnUiThread { dismissSplash(immediate = false) }
+            },
             onReaderStateChangedCallback = { isOpen ->
                 runOnUiThread {
                     readerOpen = isOpen
+                    if (!isOpen) {
+                        restoreSystemBrightness()
+                    } else if (customBrightness > 0f) {
+                        applyWindowBrightness(customBrightness)
+                    }
                     applyReaderWindowModes()
                 }
             },
@@ -389,6 +394,15 @@ class MainActivity : AppCompatActivity() {
             },
             onEnsureNotificationPermission = {
                 ensureNotificationPermission()
+            },
+            onSetBrightness = { level ->
+                runOnUiThread {
+                    customBrightness = level
+                    applyWindowBrightness(level)
+                }
+            },
+            onGetBrightness = {
+                if (customBrightness > 0f) customBrightness else readSystemBrightnessNormalized()
             },
         )
         webView.addJavascriptInterface(bridge, "ComicsNative")
@@ -412,12 +426,15 @@ class MainActivity : AppCompatActivity() {
                 }
             },
             onMainFrameError = { desc ->
-                runOnUiThread {
+                uiScope.launch {
                     dismissSplash(immediate = true)
-                    if (!forcedOfflineMode && offlineStore.hasOfflineComics(prefs.serverUrl)) {
-                        // Automatically fall back to offline reader if comics are stored locally
+                    val hasLocal = if (!forcedOfflineMode && prefs.serverUrl.isNotEmpty()) {
+                        withContext(Dispatchers.IO) { offlineStore.hasOfflineComics(prefs.serverUrl) }
+                    } else false
+
+                    if (hasLocal) {
                         Toast.makeText(
-                            this,
+                            this@MainActivity,
                             "Sin conexión al servidor · Abriendo tus cómics offline",
                             Toast.LENGTH_SHORT
                         ).show()
@@ -565,7 +582,7 @@ class MainActivity : AppCompatActivity() {
                         .url("$normalized/api/comics")
                         .get()
                         .build()
-                    probeClient.newCall(req).execute().use { resp ->
+                    HttpClients.probe.newCall(req).execute().use { resp ->
                         if (!resp.isSuccessful) {
                             return@withContext Result.failure<String>(Exception("HTTP ${resp.code}"))
                         }
@@ -610,8 +627,16 @@ class MainActivity : AppCompatActivity() {
             serverUrlInput.setSelection(prefs.serverUrl.length)
         }
 
-        val hasOffline = prefs.serverUrl.isNotEmpty() && offlineStore.hasOfflineComics(prefs.serverUrl)
-        setupOfflineBtn.visibility = if (hasOffline) View.VISIBLE else View.GONE
+        setupOfflineBtn.visibility = View.GONE
+        val checkUrl = prefs.serverUrl
+        if (checkUrl.isNotEmpty()) {
+            uiScope.launch {
+                val hasOffline = withContext(Dispatchers.IO) { offlineStore.hasOfflineComics(checkUrl) }
+                if (setupOverlay.visibility == View.VISIBLE) {
+                    setupOfflineBtn.visibility = if (hasOffline) View.VISIBLE else View.GONE
+                }
+            }
+        }
 
         val recents = prefs.getRecentServers()
         recentServersList.removeAllViews()
@@ -751,11 +776,15 @@ class MainActivity : AppCompatActivity() {
         val switchVolume = view.findViewById<SwitchMaterial>(R.id.switchVolumeKeys)
         val switchKeepScreen = view.findViewById<SwitchMaterial>(R.id.switchKeepScreen)
         val switchImmersive = view.findViewById<SwitchMaterial>(R.id.switchImmersive)
+        val switchBrightness = view.findViewById<SwitchMaterial>(R.id.switchBrightnessGesture)
+        val switchAutoSpread = view.findViewById<SwitchMaterial>(R.id.switchAutoSpread)
         val storageInfo = view.findViewById<TextView>(R.id.settingsStorageInfo)
 
         switchVolume.isChecked = prefs.volumeKeysEnabled
         switchKeepScreen.isChecked = prefs.keepScreenOn
         switchImmersive.isChecked = prefs.immersiveReader
+        switchBrightness.isChecked = prefs.brightnessGestureEnabled
+        switchAutoSpread.isChecked = prefs.autoSpreadLandscape
 
         switchVolume.setOnCheckedChangeListener { _, checked ->
             prefs.volumeKeysEnabled = checked
@@ -772,12 +801,31 @@ class MainActivity : AppCompatActivity() {
                 null
             )
         }
+        switchBrightness.setOnCheckedChangeListener { _, checked ->
+            prefs.brightnessGestureEnabled = checked
+            if (!checked) restoreSystemBrightness()
+            webView.evaluateJavascript(
+                "window.__comicsSetBrightnessGesture && window.__comicsSetBrightnessGesture($checked)",
+                null
+            )
+        }
+        switchAutoSpread.setOnCheckedChangeListener { _, checked ->
+            prefs.autoSpreadLandscape = checked
+            webView.evaluateJavascript(
+                "window.__comicsSetAutoSpread && window.__comicsSetAutoSpread($checked)",
+                null
+            )
+        }
 
         fun refreshStorageText() {
-            val summary = offlineStore.getStorageSummary(prefs.serverUrl)
-            storageInfo.text =
-                "Cómics offline: ${summary.offlineComicCount} (${OfflineStore.formatBytes(summary.offlineBytes)}) · " +
-                "Caché temporal: ${OfflineStore.formatBytes(summary.tempCacheBytes)}"
+            storageInfo.text = "Calculando almacenamiento..."
+            val url = prefs.serverUrl
+            uiScope.launch {
+                val summary = withContext(Dispatchers.IO) { offlineStore.getStorageSummary(url) }
+                storageInfo.text =
+                    "Cómics offline: ${summary.offlineComicCount} (${OfflineStore.formatBytes(summary.offlineBytes)}) · " +
+                    "Caché temporal: ${OfflineStore.formatBytes(summary.tempCacheBytes)}"
+            }
         }
         refreshStorageText()
 
@@ -796,10 +844,16 @@ class MainActivity : AppCompatActivity() {
         }
 
         view.findViewById<Button>(R.id.settingsClearCacheBtn).setOnClickListener {
-            offlineStore.clearTempCache()
             webView.clearCache(true)
-            refreshStorageText()
-            Toast.makeText(this, "Caché temporal limpiada (tus cómics offline siguen intactos)", Toast.LENGTH_SHORT).show()
+            uiScope.launch {
+                withContext(Dispatchers.IO) { offlineStore.clearTempCache() }
+                refreshStorageText()
+                Toast.makeText(
+                    this@MainActivity,
+                    "Caché temporal limpiada (tus cómics offline siguen intactos)",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
         }
 
         view.findViewById<Button>(R.id.settingsReloadBtn).setOnClickListener {
@@ -816,6 +870,49 @@ class MainActivity : AppCompatActivity() {
         dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
     }
 
+    private fun setupOverlayInsets() {
+        val basePad = (24 * resources.displayMetrics.density).toInt()
+        val applyInsets = { target: View ->
+            ViewCompat.setOnApplyWindowInsetsListener(target) { v, insets ->
+                val bars = insets.getInsets(
+                    WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+                )
+                v.setPadding(
+                    basePad + bars.left,
+                    basePad + bars.top,
+                    basePad + bars.right,
+                    basePad + bars.bottom
+                )
+                insets
+            }
+        }
+        applyInsets(setupOverlay)
+        applyInsets(errorOverlay)
+    }
+
+    private fun applyWindowBrightness(level: Float) {
+        val lp = window.attributes
+        lp.screenBrightness = level.coerceIn(0.05f, 1.0f)
+        window.attributes = lp
+    }
+
+    private fun restoreSystemBrightness() {
+        val lp = window.attributes
+        if (lp.screenBrightness != WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE) {
+            lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+            window.attributes = lp
+        }
+    }
+
+    private fun readSystemBrightnessNormalized(): Float {
+        return try {
+            val raw = Settings.System.getInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, 140)
+            (raw / 255f).coerceIn(0.08f, 1.0f)
+        } catch (_: Exception) {
+            0.55f
+        }
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
@@ -825,7 +922,14 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        webView.onResume()
         applyReaderWindowModes()
+    }
+
+    override fun onPause() {
+        CookieManager.getInstance().flush()
+        webView.onPause()
+        super.onPause()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -842,6 +946,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        CookieManager.getInstance().flush()
         uiScope.cancel()
         webView.destroy()
         super.onDestroy()

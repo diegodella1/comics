@@ -1,10 +1,21 @@
 package com.diegodella.comics
 
 import android.content.Context
+import android.util.LruCache
+import java.io.BufferedInputStream
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.InputStream
 import java.security.MessageDigest
+import java.util.concurrent.Executors
 
-data class StoredFile(
+data class StoredStream(
+    val stream: InputStream,
+    val mimeType: String,
+)
+
+data class StoredCover(
     val bytes: ByteArray,
     val mimeType: String,
 )
@@ -18,6 +29,16 @@ data class StorageSummary(
 class OfflineStore(private val context: Context) {
     private val rootDir = File(context.filesDir, "offline_store").apply { mkdirs() }
     private val tempCacheDir = File(context.cacheDir, "comics_temp_cache").apply { mkdirs() }
+
+    // Async single-threaded disk writer so WebView never blocks on flash renameTo() for covers/shell
+    private val diskWriter = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "ComicsDiskWriter").apply { isDaemon = true }
+    }
+
+    // 16 MB in-memory cover LRU for <0.2ms hits during Library scroll & 120fps CoverFlow
+    private val coverMemoryCache = object : LruCache<String, StoredCover>(16 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: StoredCover): Int = value.bytes.size.coerceAtLeast(1)
+    }
 
     private fun sha256Short(value: String): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
@@ -49,23 +70,78 @@ class OfflineStore(private val context: Context) {
         }
     }
 
+    private fun extForMime(mimeType: String): String = when (mimeType.substringBefore(';').trim().lowercase()) {
+        "image/webp" -> "webp"
+        "image/png" -> "png"
+        "image/gif" -> "gif"
+        "image/avif" -> "avif"
+        "image/jpeg", "image/jpg" -> "jpg"
+        "text/html" -> "html"
+        "application/javascript", "text/javascript" -> "js"
+        "text/css" -> "css"
+        "application/json" -> "json"
+        "application/manifest+json" -> "webmanifest"
+        "image/svg+xml" -> "svg"
+        else -> "bin"
+    }
+
+    private fun mimeForExt(ext: String): String = when (ext.lowercase()) {
+        "jpg", "jpeg" -> "image/jpeg"
+        "webp" -> "image/webp"
+        "png" -> "image/png"
+        "gif" -> "image/gif"
+        "avif" -> "image/avif"
+        "html" -> "text/html"
+        "js" -> "application/javascript"
+        "css" -> "text/css"
+        "json" -> "application/json"
+        "webmanifest" -> "application/manifest+json"
+        "svg" -> "image/svg+xml"
+        else -> "image/jpeg"
+    }
+
+    // ---- OFFLINE COMIC PAGES (1-file format with legacy .bin+.mime read compatibility) ----
+
     fun saveOfflinePage(origin: String, comicId: String, pageIndex: Int, bytes: ByteArray, mimeType: String) {
         val dir = comicPagesDir(origin, comicId).apply { mkdirs() }
-        writeAtomic(File(dir, "$pageIndex.bin"), bytes)
-        writeAtomic(File(dir, "$pageIndex.mime"), mimeType.toByteArray(Charsets.UTF_8))
+        val ext = extForMime(mimeType)
+        writeAtomic(File(dir, "$pageIndex.$ext"), bytes)
     }
 
-    fun getOfflinePage(origin: String, comicId: String, pageIndex: Int): StoredFile? {
+    fun getOfflinePageStream(origin: String, comicId: String, pageIndex: Int): StoredStream? {
         val dir = comicPagesDir(origin, comicId)
-        val bin = File(dir, "$pageIndex.bin")
-        if (!bin.isFile) return null
-        val mimeFile = File(dir, "$pageIndex.mime")
-        val mime = if (mimeFile.isFile) mimeFile.readText(Charsets.UTF_8).trim().ifEmpty { "image/jpeg" } else "image/jpeg"
-        return StoredFile(bin.readBytes(), mime)
+        if (!dir.isDirectory) return null
+
+        // New single-file format (0.jpg / 0.webp / 0.png / 0.avif)
+        for (ext in IMAGE_EXTS) {
+            val f = File(dir, "$pageIndex.$ext")
+            if (f.isFile) {
+                return StoredStream(BufferedInputStream(FileInputStream(f), 32 * 1024), mimeForExt(ext))
+            }
+        }
+
+        // Legacy v1.0–v1.2 fallback (0.bin + 0.mime)
+        val legacyBin = File(dir, "$pageIndex.bin")
+        if (legacyBin.isFile) {
+            val mimeFile = File(dir, "$pageIndex.mime")
+            val mime = if (mimeFile.isFile) {
+                mimeFile.readText(Charsets.UTF_8).trim().ifEmpty { "image/jpeg" }
+            } else {
+                "image/jpeg"
+            }
+            return StoredStream(BufferedInputStream(FileInputStream(legacyBin), 32 * 1024), mime)
+        }
+        return null
     }
 
-    fun hasOfflinePage(origin: String, comicId: String, pageIndex: Int): Boolean =
-        File(comicPagesDir(origin, comicId), "$pageIndex.bin").isFile
+    fun hasOfflinePage(origin: String, comicId: String, pageIndex: Int): Boolean {
+        val dir = comicPagesDir(origin, comicId)
+        if (!dir.isDirectory) return false
+        for (ext in IMAGE_EXTS) {
+            if (File(dir, "$pageIndex.$ext").isFile) return true
+        }
+        return File(dir, "$pageIndex.bin").isFile
+    }
 
     fun deleteOfflineComic(origin: String, comicId: String) {
         val dir = comicPagesDir(origin, comicId)
@@ -74,31 +150,82 @@ class OfflineStore(private val context: Context) {
         }
     }
 
-    fun saveOfflineCover(origin: String, path: String, bytes: ByteArray, mimeType: String) {
+    // ---- COVERS (16 MB RAM LRU + async single-file disk persistence) ----
+
+    private fun coverMemKey(origin: String, path: String): String = "${origin.lowercase()}|$path"
+
+    fun saveOfflineCoverAsync(origin: String, path: String, bytes: ByteArray, mimeType: String) {
+        coverMemoryCache.put(coverMemKey(origin, path), StoredCover(bytes, mimeType))
+        diskWriter.execute {
+            runCatching {
+                val key = sha256Short(path)
+                val ext = extForMime(mimeType)
+                writeAtomic(File(coversDir(origin), "$key.$ext"), bytes)
+            }
+        }
+    }
+
+    fun getOfflineCoverStream(origin: String, path: String): StoredStream? {
+        val mem = coverMemoryCache.get(coverMemKey(origin, path))
+        if (mem != null) {
+            return StoredStream(ByteArrayInputStream(mem.bytes), mem.mimeType)
+        }
+
         val key = sha256Short(path)
         val dir = coversDir(origin)
-        writeAtomic(File(dir, "$key.bin"), bytes)
-        writeAtomic(File(dir, "$key.mime"), mimeType.toByteArray(Charsets.UTF_8))
+        for (ext in IMAGE_EXTS) {
+            val f = File(dir, "$key.$ext")
+            if (f.isFile) {
+                val mime = mimeForExt(ext)
+                return try {
+                    val bytes = f.readBytes()
+                    if (bytes.size <= 1_500_000) {
+                        coverMemoryCache.put(coverMemKey(origin, path), StoredCover(bytes, mime))
+                    }
+                    StoredStream(ByteArrayInputStream(bytes), mime)
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        }
+
+        // Legacy v1.0–v1.2 fallback
+        val legacyBin = File(dir, "$key.bin")
+        if (legacyBin.isFile) {
+            val mimeFile = File(dir, "$key.mime")
+            val mime = if (mimeFile.isFile) {
+                mimeFile.readText(Charsets.UTF_8).trim().ifEmpty { "image/jpeg" }
+            } else {
+                "image/jpeg"
+            }
+            return try {
+                val bytes = legacyBin.readBytes()
+                if (bytes.size <= 1_500_000) {
+                    coverMemoryCache.put(coverMemKey(origin, path), StoredCover(bytes, mime))
+                }
+                StoredStream(ByteArrayInputStream(bytes), mime)
+            } catch (_: Exception) {
+                null
+            }
+        }
+        return null
     }
 
-    fun getOfflineCover(origin: String, path: String): StoredFile? {
-        val key = sha256Short(path)
-        val dir = coversDir(origin)
-        val bin = File(dir, "$key.bin")
-        if (!bin.isFile) return null
-        val mimeFile = File(dir, "$key.mime")
-        val mime = if (mimeFile.isFile) mimeFile.readText(Charsets.UTF_8).trim().ifEmpty { "image/jpeg" } else "image/jpeg"
-        return StoredFile(bin.readBytes(), mime)
+    // ---- APP SHELL (live-cached asynchronously + bundled assets/web/ fallback) ----
+
+    fun saveShellAssetAsync(origin: String, path: String, bytes: ByteArray, mimeType: String) {
+        diskWriter.execute {
+            runCatching {
+                val normalized = normalizeShellPath(path)
+                val key = sha256Short(normalized)
+                val dir = shellDir(origin)
+                writeAtomic(File(dir, "$key.bin"), bytes)
+                writeAtomic(File(dir, "$key.mime"), mimeType.toByteArray(Charsets.UTF_8))
+            }
+        }
     }
 
-    fun saveShellAsset(origin: String, path: String, bytes: ByteArray, mimeType: String) {
-        val key = sha256Short(normalizeShellPath(path))
-        val dir = shellDir(origin)
-        writeAtomic(File(dir, "$key.bin"), bytes)
-        writeAtomic(File(dir, "$key.mime"), mimeType.toByteArray(Charsets.UTF_8))
-    }
-
-    fun getShellAsset(origin: String, path: String): StoredFile? {
+    fun getShellAssetStream(origin: String, path: String): StoredStream? {
         val normalized = normalizeShellPath(path)
         val key = sha256Short(normalized)
         val dir = shellDir(origin)
@@ -106,36 +233,39 @@ class OfflineStore(private val context: Context) {
         if (bin.isFile) {
             val mimeFile = File(dir, "$key.mime")
             val mime = if (mimeFile.isFile) mimeFile.readText(Charsets.UTF_8).trim() else guessMimeType(normalized)
-            return StoredFile(bin.readBytes(), mime.ifEmpty { guessMimeType(normalized) })
+            return StoredStream(
+                BufferedInputStream(FileInputStream(bin), 16 * 1024),
+                mime.ifEmpty { guessMimeType(normalized) },
+            )
         }
 
         // Fall back to bundled copy of public/ in assets/web/
         val assetPath = "web/${normalized.trimStart('/')}"
         return try {
-            val bytes = context.assets.open(assetPath).use { it.readBytes() }
-            StoredFile(bytes, guessMimeType(normalized))
+            val stream = context.assets.open(assetPath)
+            StoredStream(stream, guessMimeType(normalized))
         } catch (_: Exception) {
             null
         }
     }
 
+    // ---- QUERIES (always call from Dispatchers.IO) ----
+
     fun hasOfflineComics(origin: String): Boolean {
+        if (origin.isBlank()) return false
         val pagesRoot = File(serverDir(origin), "pages")
         val dirs = pagesRoot.listFiles { f -> f.isDirectory } ?: return false
-        return dirs.any { dir -> dir.listFiles()?.any { it.name.endsWith(".bin") } == true }
-    }
-
-    fun listSavedPageKeys(origin: String, comicId: String): List<Int> {
-        val dir = comicPagesDir(origin, comicId)
-        if (!dir.isDirectory) return emptyList()
-        return dir.listFiles()
-            ?.filter { it.isFile && it.name.endsWith(".bin") }
-            ?.mapNotNull { it.name.removeSuffix(".bin").toIntOrNull() }
-            ?.sorted()
-            ?: emptyList()
+        return dirs.any { dir ->
+            dir.listFiles()?.any { f ->
+                f.isFile && !f.name.endsWith(".tmp") && !f.name.endsWith(".mime")
+            } == true
+        }
     }
 
     fun getStorageSummary(origin: String): StorageSummary {
+        if (origin.isBlank()) {
+            return StorageSummary(0, 0L, folderSize(tempCacheDir) + folderSize(File(context.cacheDir, "WebView")))
+        }
         val srvDir = serverDir(origin)
         val pagesRoot = File(srvDir, "pages")
         val comicDirs = pagesRoot.listFiles { f -> f.isDirectory } ?: emptyArray()
@@ -158,6 +288,7 @@ class OfflineStore(private val context: Context) {
     }
 
     fun clearTempCache() {
+        coverMemoryCache.evictAll()
         tempCacheDir.listFiles()?.forEach { it.deleteRecursively() }
     }
 
@@ -170,6 +301,8 @@ class OfflineStore(private val context: Context) {
     }
 
     companion object {
+        private val IMAGE_EXTS = arrayOf("jpg", "webp", "png", "avif", "gif")
+
         fun normalizeShellPath(path: String): String {
             val clean = path.substringBefore('?').ifEmpty { "/" }
             return if (clean == "/") "/index.html" else clean

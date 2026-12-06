@@ -13,9 +13,12 @@ class ComicsWebBridge(
     private val prefs: Prefs,
     private val offlineStore: OfflineStore,
     private val notifications: OfflineNotificationHelper,
+    private val onAppReadyCallback: () -> Unit,
     private val onReaderStateChangedCallback: (Boolean) -> Unit,
     private val onOpenSettingsCallback: () -> Unit,
     private val onEnsureNotificationPermission: () -> Unit,
+    private val onSetBrightness: (Float) -> Unit,
+    private val onGetBrightness: () -> Float,
 ) {
     @JavascriptInterface
     fun isNativeApp(): Boolean = true
@@ -27,6 +30,17 @@ class ComicsWebBridge(
     fun isFullFullEnabled(): Boolean = prefs.immersiveReader
 
     @JavascriptInterface
+    fun isBrightnessGestureEnabled(): Boolean = prefs.brightnessGestureEnabled
+
+    @JavascriptInterface
+    fun isAutoSpreadLandscape(): Boolean = prefs.autoSpreadLandscape
+
+    @JavascriptInterface
+    fun onAppReady() {
+        onAppReadyCallback()
+    }
+
+    @JavascriptInterface
     fun onReaderStateChanged(isOpen: Boolean) {
         onReaderStateChangedCallback(isOpen)
     }
@@ -35,6 +49,14 @@ class ComicsWebBridge(
     fun openSettings() {
         onOpenSettingsCallback()
     }
+
+    @JavascriptInterface
+    fun setReaderBrightness(level: Float) {
+        onSetBrightness(level.coerceIn(0.05f, 1.0f))
+    }
+
+    @JavascriptInterface
+    fun getReaderBrightness(): Float = onGetBrightness()
 
     @JavascriptInterface
     fun notifyOfflineProgress(comicId: String, title: String, done: Int, total: Int, pct: Int) {

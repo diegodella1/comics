@@ -6,14 +6,49 @@
   if (!nativeBridge) return;
 
   let fullFullEnabled = true;
+  let brightnessGestureEnabled = true;
+  let autoSpreadLandscape = false;
   try {
     fullFullEnabled = Boolean(nativeBridge.isFullFullEnabled());
+    brightnessGestureEnabled = Boolean(nativeBridge.isBrightnessGestureEnabled());
+    autoSpreadLandscape = Boolean(nativeBridge.isAutoSpreadLandscape());
   } catch {}
 
-  // 1. Polyfill Cache API on plain HTTP LAN origins so COMICS offline.js works seamlessly
+  // Keep lightweight comic metadata map (id -> { title, pageCount }) for accurate LAN offline progress
+  const comicMetaMap = new Map();
+  if (typeof window.fetch === 'function') {
+    const origFetch = window.fetch.bind(window);
+    window.fetch = function (input, init) {
+      const url = typeof input === 'string' ? input : input?.url || '';
+      const p = origFetch(input, init);
+      if (url.includes('/api/comics') && !url.includes('/pages/')) {
+        p.then((resp) => {
+          if (!resp || !resp.ok) return;
+          resp
+            .clone()
+            .json()
+            .then((data) => {
+              const list = Array.isArray(data?.comics) ? data.comics : [];
+              for (const c of list) {
+                if (c && c.id) {
+                  comicMetaMap.set(String(c.id), {
+                    title: String(c.title || 'Cómic'),
+                    pageCount: Math.max(1, Number(c.pageCount || 1)),
+                  });
+                }
+              }
+            })
+            .catch(() => {});
+        }).catch(() => {});
+      }
+      return p;
+    };
+  }
+
+  // 1. Polyfill Cache API on plain HTTP LAN origins + accurate completion detection
+  const activeLanDownloads = new Map(); // comicId -> count
   if (!('caches' in window)) {
     const keyStore = new Set();
-    const lanProgress = new Map();
     const fakeCache = {
       async put(req) {
         const url = typeof req === 'string' ? req : req?.url || '';
@@ -22,12 +57,14 @@
           const m = url.match(/\/api\/comics\/([^/]+)\/pages\/(\d+)/);
           if (m && m[1]) {
             const cid = decodeURIComponent(m[1]);
-            const count = (lanProgress.get(cid) || 0) + 1;
-            lanProgress.set(cid, count);
+            const count = (activeLanDownloads.get(cid) || 0) + 1;
+            activeLanDownloads.set(cid, count);
+            const meta = comicMetaMap.get(cid);
+            const title = meta?.title || 'Cómic';
+            const total = meta?.pageCount || 0;
+            const pct = total > 0 ? Math.min(99, Math.round((count / total) * 100)) : Math.min(95, count);
             try {
-              const idx = JSON.parse(localStorage.getItem('comics_offline_index_v1') || '{}');
-              const title = idx[cid]?.comic?.title || 'Cómic';
-              nativeBridge.notifyOfflineProgress?.(cid, title, count, 0, Math.min(95, count));
+              nativeBridge.notifyOfflineProgress?.(cid, title, count, total, pct);
             } catch {}
           }
         }
@@ -43,8 +80,10 @@
         keyStore.delete(url);
         const m = url.match(/\/api\/comics\/([^/]+)\/pages\//);
         if (m && m[1]) {
+          const cid = decodeURIComponent(m[1]);
+          activeLanDownloads.delete(cid);
           try {
-            nativeBridge.deleteOfflineComic(decodeURIComponent(m[1]));
+            nativeBridge.deleteOfflineComic(cid);
           } catch {}
         }
         return true;
@@ -66,9 +105,29 @@
         },
       });
     } catch {}
+
+    // Detect exact completion/removal on HTTP LAN when offline.js writes comics_offline_index_v1
+    try {
+      const origSetItem = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (key, value) {
+        origSetItem.call(this, key, value);
+        if (key === 'comics_offline_index_v1' && activeLanDownloads.size > 0) {
+          try {
+            const map = JSON.parse(String(value || '{}')) || {};
+            for (const cid of Array.from(activeLanDownloads.keys())) {
+              if (map[cid]) {
+                const title = map[cid]?.comic?.title || comicMetaMap.get(cid)?.title || 'Cómic';
+                activeLanDownloads.delete(cid);
+                nativeBridge.notifyOfflineDone?.(cid, String(title));
+              }
+            }
+          } catch {}
+        }
+      };
+    } catch {}
   }
 
-  // 2. Mirror offline download progress, completion & deletion to native Android notifications & storage
+  // 2. Mirror offline download progress, completion & deletion from HTTPS Service Worker
   const offlineTitleMap = new Map();
   if (typeof ServiceWorker !== 'undefined' && ServiceWorker.prototype && ServiceWorker.prototype.postMessage) {
     const origPostMessage = ServiceWorker.prototype.postMessage;
@@ -139,12 +198,21 @@
     };
   }
 
-  // 5. Full-Full Tablet CSS (true edge-to-edge with zero wasted padding/menus)
+  // 5. High-FPS Full-Full Tablet CSS (no expensive animating backdrop-filter blur)
   function injectFullFullStyles() {
     if (document.getElementById('comicsAndroidFullFullStyle')) return;
     const style = document.createElement('style');
     style.id = 'comicsAndroidFullFullStyle';
     style.textContent = `
+      /* ===== GPU-FRIENDLY CHROME SURFACES ON ANDROID TABLET ===== */
+      body.comics-fullfull .masthead,
+      body.comics-fullfull .filter-bar,
+      body.comics-fullfull .reader-bar,
+      body.comics-fullfull .mobile-bottom-nav {
+        backdrop-filter: none !important;
+        -webkit-backdrop-filter: none !important;
+      }
+
       /* ===== ANDROID FULL-FULL TABLET MODE (LIBRARY & COVERFLOW) ===== */
       body.comics-fullfull:not(.admin-body) .masthead {
         position: fixed !important;
@@ -152,10 +220,11 @@
         left: 0 !important;
         right: 0 !important;
         z-index: 430 !important;
+        background: rgba(13, 12, 11, 0.97) !important;
         transform: translateY(-115%);
         opacity: 0;
         pointer-events: none;
-        transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease;
+        transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease;
       }
 
       body.comics-fullfull:not(.admin-body) .filter-bar {
@@ -164,21 +233,20 @@
         left: 0 !important;
         right: 0 !important;
         z-index: 420 !important;
-        background: rgba(15, 13, 12, 0.96) !important;
-        backdrop-filter: blur(16px);
-        -webkit-backdrop-filter: blur(16px);
-        box-shadow: 0 14px 38px rgba(0, 0, 0, 0.65);
+        background: rgba(17, 15, 13, 0.97) !important;
+        box-shadow: 0 14px 36px rgba(0, 0, 0, 0.65);
         transform: translateY(-220%);
         opacity: 0;
         pointer-events: none;
-        transition: transform 0.26s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease;
+        transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease;
       }
 
       body.comics-fullfull:not(.admin-body) .mobile-bottom-nav {
+        background: rgba(13, 12, 11, 0.97) !important;
         transform: translateY(120%);
         opacity: 0;
         pointer-events: none;
-        transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease;
+        transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease;
       }
 
       body.comics-fullfull.comics-chrome-revealed:not(.admin-body) .masthead,
@@ -187,6 +255,21 @@
         transform: translateY(0) !important;
         opacity: 1 !important;
         pointer-events: auto !important;
+      }
+
+      /* Translucent scrim behind revealed library menu for clear tap-outside dismissal */
+      #comicsChromeScrim {
+        position: fixed;
+        inset: 0;
+        z-index: 412;
+        background: rgba(0, 0, 0, 0.46);
+        opacity: 0;
+        pointer-events: none;
+        transition: opacity 0.2s ease;
+      }
+      body.comics-fullfull.comics-chrome-revealed:not(.admin-body):not(.reader-open) #comicsChromeScrim {
+        opacity: 1;
+        pointer-events: auto;
       }
 
       body.comics-fullfull:not(.admin-body) .main-stage {
@@ -225,16 +308,45 @@
         top: calc(var(--comics-chrome-bottom, 114px) + 10px) !important;
         left: 50% !important;
         transform: translateX(-50%) translateY(-18px) !important;
-        z-index: 415 !important;
+        z-index: 418 !important;
         opacity: 0 !important;
         pointer-events: none !important;
-        transition: opacity 0.22s ease, transform 0.24s cubic-bezier(0.22, 1, 0.36, 1) !important;
+        transition: opacity 0.2s ease, transform 0.22s cubic-bezier(0.22, 1, 0.36, 1) !important;
       }
 
       body.comics-fullfull.comics-chrome-revealed:not(.admin-body) .coverflow-section .cf-context-bar {
         opacity: 1 !important;
         pointer-events: auto !important;
         transform: translateX(-50%) translateY(0) !important;
+      }
+
+      /* Minimal ghost return pill inside CoverFlow Fullscreen (hidden in reader & when menu open) */
+      #comicsCfGhostBack {
+        position: fixed;
+        top: 12px;
+        left: 14px;
+        z-index: 405;
+        display: none;
+        align-items: center;
+        gap: 5px;
+        padding: 6px 12px 6px 9px;
+        border-radius: 999px;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        background: rgba(12, 11, 10, 0.55);
+        color: rgba(244, 239, 233, 0.78);
+        font-size: 12px;
+        font-weight: 600;
+        opacity: 0.42;
+        cursor: pointer;
+        transition: opacity 0.18s ease, background 0.18s ease;
+        -webkit-tap-highlight-color: transparent;
+      }
+      #comicsCfGhostBack:active {
+        opacity: 1;
+        background: rgba(24, 21, 18, 0.92);
+      }
+      body.comics-fullfull.comics-in-coverflow:not(.admin-body):not(.reader-open):not(.comics-chrome-revealed) #comicsCfGhostBack {
+        display: inline-flex;
       }
 
       body.comics-fullfull:not(.admin-body) .coverflow-section .coverflow-viewport {
@@ -284,7 +396,6 @@
         display: none !important;
       }
 
-      /* Clean old-school iPod caption below the reflective floor */
       body.comics-fullfull:not(.admin-body) .coverflow-section .colophon-card {
         order: 2 !important;
         width: min(700px, 94vw) !important;
@@ -336,7 +447,6 @@
         margin-top: 4px !important;
       }
 
-      /* Hide action buttons in pure iPod mode; reveal them when user pulls down menu */
       body.comics-fullfull:not(.admin-body) .coverflow-section .colophon-actions {
         display: none !important;
         margin-top: 4px !important;
@@ -344,6 +454,8 @@
         flex-wrap: wrap !important;
         justify-content: center !important;
         gap: 8px !important;
+        position: relative;
+        z-index: 418;
       }
 
       body.comics-fullfull.comics-chrome-revealed:not(.admin-body) .coverflow-section .colophon-actions {
@@ -379,19 +491,19 @@
         }
       }
 
-      /* Ultra-subtle top handle pill ONLY outside reader when menus are hidden */
+      /* Generous 116x30 hit target for top pull pill (visually ultra-subtle 36x3.5px) */
       #comicsTopPullHandle {
         position: fixed;
         top: 0;
         left: 50%;
         transform: translateX(-50%);
-        width: 96px;
-        height: 22px;
+        width: 116px;
+        height: 30px;
         z-index: 410;
         display: none;
         align-items: flex-start;
         justify-content: center;
-        padding-top: 6px;
+        padding-top: 7px;
         background: transparent;
         border: 0;
         cursor: pointer;
@@ -399,49 +511,66 @@
       }
       #comicsTopPullHandle::after {
         content: "";
-        width: 34px;
+        width: 36px;
         height: 3.5px;
         border-radius: 999px;
-        background: rgba(244, 239, 233, 0.26);
+        background: rgba(244, 239, 233, 0.28);
         box-shadow: 0 1px 6px rgba(0, 0, 0, 0.55);
       }
       body.comics-fullfull:not(.admin-body):not(.reader-open):not(.comics-chrome-revealed) #comicsTopPullHandle {
         display: flex;
       }
 
-      /* One-time subtle gesture hint toast */
-      #comicsGestureToast {
+      /* Floating gesture / brightness pills */
+      #comicsGestureToast,
+      #comicsBrightnessPill {
         position: fixed;
-        top: 18px;
         left: 50%;
-        transform: translateX(-50%) translateY(-16px);
         z-index: 999;
-        padding: 9px 16px;
+        padding: 8px 16px;
         border-radius: 999px;
-        background: rgba(18, 16, 14, 0.92);
-        border: 1px solid rgba(212, 162, 89, 0.38);
+        background: rgba(16, 14, 12, 0.94);
+        border: 1px solid rgba(212, 162, 89, 0.42);
         color: #f4efe9;
         font-size: 12.5px;
-        font-weight: 500;
-        letter-spacing: 0.01em;
-        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.65);
+        font-weight: 600;
+        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.65);
         opacity: 0;
         pointer-events: none;
-        transition: opacity 0.28s ease, transform 0.28s ease;
+        transition: opacity 0.22s ease, transform 0.22s ease;
         white-space: nowrap;
         max-width: 92vw;
         overflow: hidden;
         text-overflow: ellipsis;
       }
+      #comicsGestureToast {
+        top: 18px;
+        transform: translateX(-50%) translateY(-14px);
+      }
       #comicsGestureToast.visible {
         opacity: 1;
         transform: translateX(-50%) translateY(0);
+      }
+      #comicsBrightnessPill {
+        top: 50%;
+        transform: translate(-50%, -50%) scale(0.92);
+        font-family: monospace;
+        font-size: 14px;
+        padding: 10px 18px;
+      }
+      #comicsBrightnessPill.visible {
+        opacity: 1;
+        transform: translate(-50%, -50%) scale(1);
       }
 
       /* ===== ANDROID FULL-FULL READER (100% EDGE-TO-EDGE, ZERO PADDING/BORDERS) ===== */
       body.comics-fullfull .reader-overlay {
         width: 100vw !important;
         height: 100dvh !important;
+      }
+
+      body.comics-fullfull .reader-overlay .reader-bar {
+        background: rgba(13, 12, 11, 0.95) !important;
       }
 
       body.comics-fullfull .reader-overlay.hud-hidden .reader-canvas,
@@ -521,6 +650,17 @@
     );
   }
 
+  function isCoverFlowCurrentlyOpen() {
+    const cf = document.getElementById('coverflowView');
+    return Boolean(cf && !cf.classList.contains('hidden'));
+  }
+
+  function isReaderZoomed() {
+    const lbl = document.getElementById('readerZoomLabel')?.textContent || '100%';
+    const num = parseInt(lbl, 10);
+    return Number.isFinite(num) && num > 102;
+  }
+
   function updateMastheadHeightVar() {
     const masthead = document.querySelector('.masthead');
     const filterBar = document.querySelector('.filter-bar');
@@ -576,6 +716,51 @@
     }, durationMs);
   }
 
+  function showBrightnessPill(pct) {
+    if (!document.body) return;
+    let el = document.getElementById('comicsBrightnessPill');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'comicsBrightnessPill';
+      document.body.appendChild(el);
+    }
+    el.textContent = `☀ ${Math.round(pct)}%`;
+    el.classList.add('visible');
+    clearTimeout(el._hideTimer);
+    el._hideTimer = setTimeout(() => {
+      el.classList.remove('visible');
+    }, 900);
+  }
+
+  // Auto-spread helper: cycles #readerModeBtn cleanly until desired label ('Pliego' or saved portrait mode)
+  let savedPortraitModeLabel = null;
+  function cycleReaderModeTo(targetLabel) {
+    const modeBtn = document.getElementById('readerModeBtn');
+    if (!modeBtn || !targetLabel) return;
+    const norm = (s) => String(s || '').trim().toLowerCase();
+    for (let i = 0; i < 4; i++) {
+      if (norm(modeBtn.textContent) === norm(targetLabel)) return;
+      modeBtn.click();
+    }
+  }
+
+  function applyAutoSpreadForOrientation(isLandscape) {
+    if (!autoSpreadLandscape || !isReaderCurrentlyOpen()) return;
+    const modeBtn = document.getElementById('readerModeBtn');
+    if (!modeBtn) return;
+    const currentLabel = (modeBtn.textContent || '').trim();
+    if (isLandscape) {
+      if (currentLabel.toLowerCase() !== 'pliego') {
+        savedPortraitModeLabel = currentLabel || 'Hoja 3D';
+        cycleReaderModeTo('Pliego');
+      }
+    } else if (savedPortraitModeLabel && currentLabel.toLowerCase() === 'pliego') {
+      const target = savedPortraitModeLabel;
+      savedPortraitModeLabel = null;
+      cycleReaderModeTo(target);
+    }
+  }
+
   window.__comicsSetFullFull = function (enabled) {
     fullFullEnabled = Boolean(enabled);
     if (!document.body) return;
@@ -591,15 +776,27 @@
     }
   };
 
+  window.__comicsSetBrightnessGesture = function (enabled) {
+    brightnessGestureEnabled = Boolean(enabled);
+  };
+
+  window.__comicsSetAutoSpread = function (enabled) {
+    autoSpreadLandscape = Boolean(enabled);
+    if (autoSpreadLandscape && isReaderCurrentlyOpen()) {
+      const isLandscape = (window.innerWidth || 0) > (window.innerHeight || 0);
+      applyAutoSpreadForOrientation(isLandscape);
+    }
+  };
+
   window.__comicsOnOrientationChanged = function (isLandscape) {
     if (document.documentElement) {
       document.documentElement.dataset.tabletOrientation = isLandscape ? 'landscape' : 'portrait';
     }
     updateMastheadHeightVar();
+    applyAutoSpreadForOrientation(Boolean(isLandscape));
     try {
       window.dispatchEvent(new Event('resize'));
     } catch {}
-    // Re-settle layout after Chromium finishes updating 100dvh/100vw on rotation
     setTimeout(() => {
       updateMastheadHeightVar();
       try {
@@ -608,7 +805,7 @@
     }, 140);
   };
 
-  // 6. Smart Android Back button handler
+  // 6. Smart Android Back button handler (now handles CoverFlow -> Library cleanly!)
   window.__comicsHandleBack = function () {
     const readerOverlay = document.getElementById('readerOverlay');
     if (readerOverlay && !readerOverlay.classList.contains('hidden')) {
@@ -640,10 +837,18 @@
       }
     }
 
-    // If floating library chrome is revealed in Full-Full mode, Back tucks it away first
     if (fullFullEnabled && document.body && document.body.classList.contains('comics-chrome-revealed')) {
       setChromeRevealed(false);
       return true;
+    }
+
+    // CoverFlow Fullscreen -> cleanly return to Biblioteca!
+    if (isCoverFlowCurrentlyOpen()) {
+      const cfBack = document.getElementById('cfBackToLibBtn');
+      if (cfBack) {
+        cfBack.click();
+        return true;
+      }
     }
 
     const colBack = document.getElementById('collectionBackBtn');
@@ -655,10 +860,14 @@
     return false;
   };
 
-  // 7. Hardware volume-key page turning inside the reader
+  // 7. Hardware volume-key page turning inside the reader (+ auto-hide reader HUD)
   window.__comicsVolumeTurn = function (dir) {
     const readerOverlay = document.getElementById('readerOverlay');
     if (!readerOverlay || readerOverlay.classList.contains('hidden')) return false;
+
+    if (fullFullEnabled && !readerOverlay.classList.contains('hud-hidden')) {
+      readerOverlay.classList.add('hud-hidden');
+    }
 
     const modeBtn = document.getElementById('readerModeBtn');
     const isScrollMode = modeBtn && modeBtn.textContent && modeBtn.textContent.toLowerCase().includes('scroll');
@@ -680,22 +889,31 @@
     return false;
   };
 
-  // 8. Gesture controller for Full-Full mode:
-  //    - Swipe down from top edge -> show menu (library or reader)
-  //    - Swipe up from bottom edge -> show menu (library or reader)
-  //    - Swipe up on top area when menu is visible -> hide menu
-  //    - Two-finger tap anywhere -> toggle menu
+  // 8. Zero-conflict Tablet Gesture Controller:
+  //    - Safe top-zone swipe down (y in [28, 128]) -> reveal menu (avoids Android notification shade!)
+  //    - No bottom-edge conflict (leaves LineageOS Home/Recents swipe untouched!)
+  //    - Strict 2-finger tap (maxDrift < 12px, < 220ms, disabled when zoomed) -> toggle menu
+  //    - Left-edge vertical drag inside reader (x <= 12% width) -> live screen brightness!
   function bindFullFullGestures() {
     let edgeSwipe = null;
     let twoFingerTap = null;
+    let brightnessDrag = null;
+    let currentBrightness = 0.65;
+    try {
+      const initB = Number(nativeBridge.getReaderBrightness?.());
+      if (Number.isFinite(initB) && initB > 0) currentBrightness = initB;
+    } catch {}
 
     window.addEventListener(
       'touchstart',
       (e) => {
-        if (!fullFullEnabled) return;
-
         if (e.touches.length === 2) {
           edgeSwipe = null;
+          brightnessDrag = null;
+          if (!fullFullEnabled || (isReaderCurrentlyOpen() && isReaderZoomed())) {
+            twoFingerTap = null;
+            return;
+          }
           twoFingerTap = {
             t: Date.now(),
             x0: e.touches[0].clientX,
@@ -710,6 +928,7 @@
         if (e.touches.length === 1) {
           twoFingerTap = null;
           const touch = e.touches[0];
+          const vw = window.innerWidth || 800;
           const vh = window.innerHeight || 800;
           const y = touch.clientY;
           const x = touch.clientX;
@@ -718,19 +937,33 @@
             ? !document.getElementById('readerOverlay')?.classList.contains('hud-hidden')
             : document.body.classList.contains('comics-chrome-revealed');
 
-          let zone = null;
-          if (!menuVisible && y <= 84) zone = 'top-pull';
-          else if (!menuVisible && y >= vh - 72) zone = 'bottom-pull';
-          else if (menuVisible && y <= 230) zone = 'top-dismiss';
-
-          if (zone) {
-            edgeSwipe = { zone, startX: x, startY: y, handled: false };
+          // Left-edge brightness drag inside reader (only when not zoomed and HUD hidden)
+          if (readerOpen && brightnessGestureEnabled && !isReaderZoomed() && x <= Math.max(54, vw * 0.12) && y > 60 && y < vh - 60) {
+            brightnessDrag = {
+              startX: x,
+              startY: y,
+              startVal: currentBrightness,
+              active: false,
+            };
           } else {
-            edgeSwipe = null;
+            brightnessDrag = null;
           }
+
+          if (!fullFullEnabled) {
+            edgeSwipe = null;
+            return;
+          }
+
+          // Safe top pull zone below Android system bezel (28..128px)
+          let zone = null;
+          if (!menuVisible && y >= 28 && y <= 128) zone = 'top-pull';
+          else if (menuVisible && !readerOpen && y <= 160) zone = 'top-dismiss';
+
+          edgeSwipe = zone ? { zone, startX: x, startY: y, handled: false } : null;
         } else {
           edgeSwipe = null;
           twoFingerTap = null;
+          brightnessDrag = null;
         }
       },
       { passive: true, capture: true },
@@ -742,16 +975,41 @@
         if (twoFingerTap && e.touches.length === 2) {
           const d0 = Math.hypot(e.touches[0].clientX - twoFingerTap.x0, e.touches[0].clientY - twoFingerTap.y0);
           const d1 = Math.hypot(e.touches[1].clientX - twoFingerTap.x1, e.touches[1].clientY - twoFingerTap.y1);
-          if (d0 > 22 || d1 > 22) twoFingerTap.moved = true;
+          if (d0 > 12 || d1 > 12) twoFingerTap.moved = true;
           return;
         }
 
-        if (!edgeSwipe || edgeSwipe.handled || e.touches.length !== 1) return;
+        if (e.touches.length !== 1) return;
         const touch = e.touches[0];
+
+        // Reader left-edge brightness gesture
+        if (brightnessDrag && isReaderCurrentlyOpen()) {
+          const dx = touch.clientX - brightnessDrag.startX;
+          const dy = touch.clientY - brightnessDrag.startY;
+          if (!brightnessDrag.active) {
+            if (Math.abs(dy) > 18 && Math.abs(dy) > Math.abs(dx) * 1.6) {
+              brightnessDrag.active = true;
+              edgeSwipe = null;
+            } else if (Math.abs(dx) > 16) {
+              brightnessDrag = null;
+            }
+          }
+          if (brightnessDrag && brightnessDrag.active) {
+            const vh = Math.max(300, window.innerHeight || 800);
+            const delta = -dy / (vh * 0.55);
+            currentBrightness = Math.max(0.05, Math.min(1.0, brightnessDrag.startVal + delta));
+            try {
+              nativeBridge.setReaderBrightness?.(currentBrightness);
+            } catch {}
+            showBrightnessPill(currentBrightness * 100);
+            return;
+          }
+        }
+
+        if (!edgeSwipe || edgeSwipe.handled) return;
         const dx = touch.clientX - edgeSwipe.startX;
         const dy = touch.clientY - edgeSwipe.startY;
-
-        if (Math.abs(dy) < 42 || Math.abs(dy) < Math.abs(dx) * 1.35) return;
+        if (Math.abs(dy) < 42 || Math.abs(dy) < Math.abs(dx) * 1.45) return;
 
         const readerOpen = isReaderCurrentlyOpen();
 
@@ -765,23 +1023,9 @@
           try {
             nativeBridge.haptic(8);
           } catch {}
-        } else if (edgeSwipe.zone === 'bottom-pull' && dy < 0) {
-          edgeSwipe.handled = true;
-          if (readerOpen) {
-            document.getElementById('readerOverlay')?.classList.remove('hud-hidden');
-          } else {
-            setChromeRevealed(true);
-          }
-          try {
-            nativeBridge.haptic(8);
-          } catch {}
         } else if (edgeSwipe.zone === 'top-dismiss' && dy < 0) {
           edgeSwipe.handled = true;
-          if (readerOpen) {
-            document.getElementById('readerOverlay')?.classList.add('hud-hidden');
-          } else {
-            setChromeRevealed(false);
-          }
+          setChromeRevealed(false);
           try {
             nativeBridge.haptic(6);
           } catch {}
@@ -795,30 +1039,42 @@
       (e) => {
         if (twoFingerTap && e.touches.length === 0) {
           const elapsed = Date.now() - twoFingerTap.t;
-          if (!twoFingerTap.moved && elapsed <= 340) {
+          if (!twoFingerTap.moved && elapsed <= 220) {
             toggleMenuForCurrentContext();
           }
           twoFingerTap = null;
         }
         if (e.touches.length === 0) {
           edgeSwipe = null;
+          brightnessDrag = null;
         }
       },
       { passive: true, capture: true },
     );
 
-    // Tap outside revealed library chrome to auto-hide it
+    // Click handling for chrome auto-dismiss + auto-hide reader HUD on page turn
     document.addEventListener(
       'click',
       (e) => {
-        if (!fullFullEnabled || !document.body.classList.contains('comics-chrome-revealed')) return;
-        if (isReaderCurrentlyOpen()) return;
         const target = e.target;
         if (!target || typeof target.closest !== 'function') return;
 
-        // If user switched a view tab, tuck the menu away cleanly after switching
+        if (fullFullEnabled && isReaderCurrentlyOpen()) {
+          if (target.closest('#readerPrevBtn') || target.closest('#readerNextBtn')) {
+            document.getElementById('readerOverlay')?.classList.add('hud-hidden');
+          }
+          return;
+        }
+
+        if (!fullFullEnabled || !document.body.classList.contains('comics-chrome-revealed')) return;
+
         if (target.closest('.view-btn') || target.closest('.mobile-nav-btn')) {
-          setTimeout(() => setChromeRevealed(false), 180);
+          setTimeout(() => setChromeRevealed(false), 160);
+          return;
+        }
+
+        if (target.id === 'comicsChromeScrim') {
+          setChromeRevealed(false);
           return;
         }
 
@@ -850,32 +1106,70 @@
     updateMastheadHeightVar();
     window.addEventListener('resize', updateMastheadHeightVar, { passive: true });
 
-    // Top pull handle pill (outside reader) so 1-tap or swipe from top always opens the menu
-    if (!document.getElementById('comicsTopPullHandle') && document.body && !document.body.classList.contains('admin-body')) {
-      const handle = document.createElement('button');
-      handle.id = 'comicsTopPullHandle';
-      handle.type = 'button';
-      handle.setAttribute('aria-label', 'Mostrar menú');
-      handle.addEventListener('click', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        setChromeRevealed(true);
-      });
-      document.body.appendChild(handle);
+    // Signal native Splash Screen that the DOM shell is ready for fast dismiss
+    try {
+      nativeBridge.onAppReady?.();
+    } catch {}
+
+    if (document.body && !document.body.classList.contains('admin-body')) {
+      if (!document.getElementById('comicsChromeScrim')) {
+        const scrim = document.createElement('div');
+        scrim.id = 'comicsChromeScrim';
+        document.body.appendChild(scrim);
+      }
+
+      if (!document.getElementById('comicsTopPullHandle')) {
+        const handle = document.createElement('button');
+        handle.id = 'comicsTopPullHandle';
+        handle.type = 'button';
+        handle.setAttribute('aria-label', 'Mostrar menú');
+        handle.addEventListener('click', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          setChromeRevealed(true);
+        });
+        document.body.appendChild(handle);
+      }
+
+      if (!document.getElementById('comicsCfGhostBack')) {
+        const ghostBack = document.createElement('button');
+        ghostBack.id = 'comicsCfGhostBack';
+        ghostBack.type = 'button';
+        ghostBack.innerHTML =
+          '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>' +
+          '<span>Biblioteca</span>';
+        ghostBack.addEventListener('click', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          document.getElementById('cfBackToLibBtn')?.click();
+        });
+        document.body.appendChild(ghostBack);
+      }
     }
 
     let lastReaderOpen = null;
-    function syncReaderState() {
+    function syncUiStates() {
       const isOpen = isReaderCurrentlyOpen();
+      const inCf = isCoverFlowCurrentlyOpen();
+      if (document.body) {
+        document.body.classList.toggle('comics-in-coverflow', inCf);
+      }
+
       if (isOpen !== lastReaderOpen) {
         lastReaderOpen = isOpen;
         if (isOpen && fullFullEnabled) {
           setChromeRevealed(false);
-          // Start reading immediately in true Full-Full with zero HUD bars
           const readerOverlay = document.getElementById('readerOverlay');
           if (readerOverlay) {
             requestAnimationFrame(() => readerOverlay.classList.add('hud-hidden'));
           }
+        }
+        if (isOpen && autoSpreadLandscape) {
+          const isLandscape = (window.innerWidth || 0) > (window.innerHeight || 0);
+          requestAnimationFrame(() => applyAutoSpreadForOrientation(isLandscape));
+        }
+        if (!isOpen) {
+          savedPortraitModeLabel = null;
         }
         try {
           nativeBridge.onReaderStateChanged(Boolean(isOpen));
@@ -883,14 +1177,18 @@
       }
     }
 
-    syncReaderState();
-    const observer = new MutationObserver(syncReaderState);
+    syncUiStates();
+    const observer = new MutationObserver(syncUiStates);
     if (document.body) {
       observer.observe(document.body, { attributes: true, attributeFilter: ['class'] });
     }
     const readerOverlay = document.getElementById('readerOverlay');
     if (readerOverlay) {
       observer.observe(readerOverlay, { attributes: true, attributeFilter: ['class'] });
+    }
+    const coverflowView = document.getElementById('coverflowView');
+    if (coverflowView) {
+      observer.observe(coverflowView, { attributes: true, attributeFilter: ['class'] });
     }
 
     // Hide browser PWA install button inside the native Android APK
@@ -941,21 +1239,20 @@
     bindFullFullGestures();
     attachLegacyCurlUpgrader();
 
-    // Show one-time gesture onboarding toast on first launch in Full-Full mode
+    // One-time gesture onboarding toast on first launch
     if (fullFullEnabled && !document.body.classList.contains('admin-body')) {
       try {
-        if (!localStorage.getItem('comics_android_ff_hint_v1')) {
-          localStorage.setItem('comics_android_ff_hint_v1', '1');
+        if (!localStorage.getItem('comics_android_ff_hint_v2')) {
+          localStorage.setItem('comics_android_ff_hint_v2', '1');
           setTimeout(() => {
-            showGestureToast('Pantalla completa · Deslizá desde arriba o tocá con 2 dedos para ver el menú', 4500);
-          }, 700);
+            showGestureToast('Deslizá hacia abajo o tocá la barra superior para ver el menú', 4200);
+          }, 600);
         }
       } catch {}
     }
   }
 
-  // 10. Real Cylindrical Bending 3D Paper Curl fallback for unmodified servers
-  //     (automatically yields if the server already ships reader.js with __comicsRealCurlV2)
+  // 10. High-FPS Pre-Rasterized Cylindrical 3D Paper Curl fallback for unmodified servers
   function attachLegacyCurlUpgrader() {
     let lastGrabY = 0.72;
     let rafId = null;
@@ -1009,15 +1306,72 @@
       ctx.drawImage(img, dx, dy, dw, dh);
     }
 
+    function ensureBuffers(canvas, frontImg, underImg, w, h, dpr, rtl) {
+      let cache = canvas._curlCache;
+      if (!cache) {
+        cache = {
+          front: document.createElement('canvas'),
+          under: document.createElement('canvas'),
+          back: document.createElement('canvas'),
+          frontKey: '',
+          underKey: '',
+          w: 0,
+          h: 0,
+          rtl: false,
+        };
+        canvas._curlCache = cache;
+      }
+
+      const scale = Math.min(dpr, 1280 / Math.max(w, h, 1));
+      const bw = Math.max(1, Math.round(w * scale));
+      const bh = Math.max(1, Math.round(h * scale));
+      const fKey = frontImg && frontImg.complete && frontImg.naturalWidth ? `${frontImg.src}|${frontImg.naturalWidth}` : '';
+      const uKey = underImg && underImg.complete && underImg.naturalWidth ? `${underImg.src}|${underImg.naturalWidth}` : '';
+      const changed = cache.w !== bw || cache.h !== bh || cache.rtl !== Boolean(rtl);
+
+      const bake = (buf, img, fill, alpha) => {
+        buf.width = bw;
+        buf.height = bh;
+        const bctx = buf.getContext('2d', { alpha: false });
+        if (!bctx) return;
+        bctx.fillStyle = fill;
+        bctx.fillRect(0, 0, bw, bh);
+        if (img && img.complete && img.naturalWidth) {
+          bctx.save();
+          if (rtl) {
+            bctx.translate(bw, 0);
+            bctx.scale(-1, 1);
+          }
+          if (alpha < 1) bctx.globalAlpha = alpha;
+          drawContained(bctx, img, bw, bh);
+          bctx.restore();
+        }
+      };
+
+      if (changed || cache.frontKey !== fKey) {
+        bake(cache.front, frontImg, '#141210', 1);
+        bake(cache.back, frontImg, '#e2dacb', 0.22);
+        cache.frontKey = fKey;
+      }
+      if (changed || cache.underKey !== uKey) {
+        bake(cache.under, underImg, '#0c0b0a', 1);
+        cache.underKey = uKey;
+      }
+      cache.w = bw;
+      cache.h = bh;
+      cache.rtl = Boolean(rtl);
+      return cache;
+    }
+
     function renderCurl(canvas, frontImg, underImg, progress, grabY, rtl) {
-      const ctx = canvas.getContext('2d');
+      const ctx = canvas.getContext('2d', { alpha: false });
       if (!ctx) return;
       const rect = canvas.getBoundingClientRect();
       const w = rect.width;
       const h = rect.height;
       if (w < 8 || h < 8) return;
 
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
       const bw = Math.max(1, Math.round(w * dpr));
       const bh = Math.max(1, Math.round(h * dpr));
       if (canvas.width !== bw || canvas.height !== bh) {
@@ -1025,20 +1379,9 @@
         canvas.height = bh;
       }
 
+      const buffers = ensureBuffers(canvas, frontImg, underImg, w, h, dpr, rtl);
       const p = Math.max(0, Math.min(1, progress));
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.clearRect(0, 0, w, h);
-
-      const drawPageLocal = (img, mirror) => {
-        const flip = Boolean(mirror) !== Boolean(rtl);
-        ctx.save();
-        if (flip) {
-          ctx.translate(w, 0);
-          ctx.scale(-1, 1);
-        }
-        drawContained(ctx, img, w, h);
-        ctx.restore();
-      };
 
       ctx.save();
       if (rtl) {
@@ -1046,16 +1389,13 @@
         ctx.scale(-1, 1);
       }
 
-      ctx.fillStyle = '#0c0b0a';
-      ctx.fillRect(0, 0, w, h);
-      if (underImg && underImg.complete && underImg.naturalWidth) drawPageLocal(underImg, false);
-
+      ctx.drawImage(buffers.under, 0, 0, w, h);
       if (p >= 0.999) {
         ctx.restore();
         return;
       }
       if (p <= 0.001) {
-        drawPageLocal(frontImg, false);
+        ctx.drawImage(buffers.front, 0, 0, w, h);
         ctx.restore();
         return;
       }
@@ -1083,7 +1423,6 @@
       ctx.translate(cx, cy);
       ctx.rotate(tilt);
 
-      // Cast shadow on next page
       const shadowReach = R * (1.7 + 1.1 * liftEnv);
       if (shadowReach > 2) {
         const shGrad = ctx.createLinearGradient(foldU, 0, foldU + shadowReach, 0);
@@ -1094,7 +1433,6 @@
         ctx.fillRect(foldU, -halfV - 20, shadowReach, halfV * 2 + 40);
       }
 
-      // Flat uncurled front
       if (foldU > -halfU) {
         ctx.save();
         ctx.beginPath();
@@ -1103,7 +1441,7 @@
         ctx.save();
         ctx.rotate(-tilt);
         ctx.translate(-cx, -cy);
-        drawPageLocal(frontImg, false);
+        ctx.drawImage(buffers.front, 0, 0, w, h);
         ctx.restore();
 
         const creaseW = R * 0.48;
@@ -1115,9 +1453,8 @@
         ctx.restore();
       }
 
-      // Curved ascending front arch
       const halfPi = Math.PI * 0.5;
-      const steps = 12;
+      const steps = 8;
       for (let i = 0; i < steps; i++) {
         const a0 = (i / steps) * halfPi;
         const a1 = ((i + 1) / steps) * halfPi;
@@ -1132,16 +1469,14 @@
 
         ctx.save();
         ctx.beginPath();
-        ctx.rect(x0 - 0.35, -halfV - 20, dx + 1.0, halfV * 2 + 40);
+        ctx.rect(x0 - 0.4, -halfV - 20, dx + 1.1, halfV * 2 + 40);
         ctx.clip();
         ctx.save();
         ctx.translate(x0, 0);
         ctx.scale(dx / du, 1);
         ctx.translate(-u0, 0);
         clipPageRectInUV();
-        ctx.fillStyle = '#141210';
-        ctx.fillRect(0, 0, w, h);
-        drawPageLocal(frontImg, false);
+        ctx.drawImage(buffers.front, 0, 0, w, h);
         const midA = (a0 + a1) * 0.5;
         const spec = Math.pow(Math.sin(midA * 1.12), 2.2) * 0.22;
         const shade = Math.pow(midA / halfPi, 3.0) * 0.24 + Math.pow(1 - midA / halfPi, 2.2) * 0.14;
@@ -1157,9 +1492,18 @@
         ctx.restore();
       }
 
-      // Curled-over backside flap
       const flapStart = foldU + Math.PI * R;
       if (flapStart < halfU) {
+        const flapOuterEdgeX = 2 * foldU + Math.PI * R - halfU;
+        const flapShadowW = R * (0.95 + 0.55 * liftEnv);
+        if (flapShadowW > 2) {
+          const fsh = ctx.createLinearGradient(flapOuterEdgeX - flapShadowW, 0, flapOuterEdgeX + 2, 0);
+          fsh.addColorStop(0, 'rgba(0,0,0,0)');
+          fsh.addColorStop(1, `rgba(0,0,0,${(0.36 * (0.35 + 0.65 * liftEnv)).toFixed(3)})`);
+          ctx.fillStyle = fsh;
+          ctx.fillRect(flapOuterEdgeX - flapShadowW, -halfV - 20, flapShadowW + 4, halfV * 2 + 40);
+        }
+
         ctx.save();
         ctx.beginPath();
         ctx.rect(-halfU * 3 - 40, -halfV - 20, foldU - (-halfU * 3 - 40) + 0.8, halfV * 2 + 40);
@@ -1169,30 +1513,15 @@
         ctx.scale(-1, 1);
 
         ctx.save();
-        ctx.rotate(-tilt);
-        ctx.translate(-cx, -cy);
-        ctx.shadowColor = `rgba(0,0,0,${(0.42 * (0.35 + 0.65 * liftEnv)).toFixed(3)})`;
-        ctx.shadowBlur = 22;
-        ctx.shadowOffsetX = -6;
-        ctx.shadowOffsetY = 4;
-        ctx.fillStyle = '#ddd6c7';
-        ctx.fillRect(0, 0, w, h);
-        ctx.restore();
-
-        ctx.save();
         clipPageRectInUV();
-        ctx.fillStyle = '#dfd8c8';
-        ctx.fillRect(0, 0, w, h);
-        ctx.globalAlpha = 0.22;
-        drawPageLocal(frontImg, false);
-        ctx.globalAlpha = 1;
+        ctx.drawImage(buffers.back, 0, 0, w, h);
         ctx.translate(cx, cy);
         ctx.rotate(tilt);
         const flapGrad = ctx.createLinearGradient(flapStart, 0, halfU, 0);
         flapGrad.addColorStop(0, 'rgba(0,0,0,0.28)');
         flapGrad.addColorStop(0.28, 'rgba(0,0,0,0.06)');
         flapGrad.addColorStop(0.75, 'rgba(255,255,255,0.08)');
-        flapGrad.addColorStop(1, 'rgba(0,0,0,0.12)');
+        flapGrad.addColorStop(1, 'rgba(0,0,0,0.14)');
         ctx.fillStyle = flapGrad;
         ctx.fillRect(flapStart - 2, -halfV - 20, halfU - flapStart + 24, halfV * 2 + 40);
         ctx.restore();
@@ -1201,7 +1530,6 @@
         ctx.restore();
       }
 
-      // Curved descending backside arch
       for (let i = 0; i < steps; i++) {
         const a0 = halfPi + (i / steps) * halfPi;
         const a1 = halfPi + ((i + 1) / steps) * halfPi;
@@ -1216,18 +1544,14 @@
 
         ctx.save();
         ctx.beginPath();
-        ctx.rect(x1 - 0.55, -halfV - 20, dx + 1.1, halfV * 2 + 40);
+        ctx.rect(x1 - 0.6, -halfV - 20, dx + 1.2, halfV * 2 + 40);
         ctx.clip();
         ctx.save();
         ctx.translate(x0, 0);
         ctx.scale(-dx / du, 1);
         ctx.translate(-u0, 0);
         clipPageRectInUV();
-        ctx.fillStyle = '#e5dfd1';
-        ctx.fillRect(0, 0, w, h);
-        ctx.globalAlpha = 0.22;
-        drawPageLocal(frontImg, false);
-        ctx.globalAlpha = 1;
+        ctx.drawImage(buffers.back, 0, 0, w, h);
         const t = (i + 0.5) / steps;
         const hi = Math.pow(Math.sin(t * Math.PI), 1.4) * 0.28;
         const sh = (1 - Math.sin(t * Math.PI)) * 0.26 + t * 0.12;
@@ -1250,19 +1574,11 @@
     function readProgressFromTransform(el) {
       const tr = getComputedStyle(el).transform;
       if (!tr || tr === 'none') return 0;
-      const m = tr.match(/matrix3d\(([^)]+)\)/);
+      const m = tr.match(/matrix3d\(([^)]+)\)/) || tr.match(/matrix\(([^)]+)\)/);
       if (m) {
         const vals = m[1].split(',').map(Number);
         const cosTheta = Math.max(-1, Math.min(1, vals[0]));
-        const angleRad = Math.acos(cosTheta);
-        return Math.max(0, Math.min(1, angleRad / ((172 * Math.PI) / 180)));
-      }
-      const m2 = tr.match(/matrix\(([^)]+)\)/);
-      if (m2) {
-        const vals = m2[1].split(',').map(Number);
-        const cosTheta = Math.max(-1, Math.min(1, vals[0]));
-        const angleRad = Math.acos(cosTheta);
-        return Math.max(0, Math.min(1, angleRad / ((172 * Math.PI) / 180)));
+        return Math.max(0, Math.min(1, Math.acos(cosTheta) / ((172 * Math.PI) / 180)));
       }
       return 0;
     }
@@ -1282,6 +1598,10 @@
         top.style.opacity = '';
         under.style.opacity = '';
         return;
+      }
+
+      if (fullFullEnabled) {
+        document.getElementById('readerOverlay')?.classList.add('hud-hidden');
       }
 
       if (!canvas) {

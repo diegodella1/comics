@@ -28,6 +28,14 @@ class Prefs(context: Context) {
         get() = prefs.getBoolean(KEY_IMMERSIVE_READER, true)
         set(value) = prefs.edit().putBoolean(KEY_IMMERSIVE_READER, value).apply()
 
+    var brightnessGestureEnabled: Boolean
+        get() = prefs.getBoolean(KEY_BRIGHTNESS_GESTURE, true)
+        set(value) = prefs.edit().putBoolean(KEY_BRIGHTNESS_GESTURE, value).apply()
+
+    var autoSpreadLandscape: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_SPREAD_LANDSCAPE, false)
+        set(value) = prefs.edit().putBoolean(KEY_AUTO_SPREAD_LANDSCAPE, value).apply()
+
     fun getRecentServers(): List<String> {
         val raw = prefs.getString(KEY_RECENT_SERVERS, "[]") ?: "[]"
         return try {
@@ -59,6 +67,8 @@ class Prefs(context: Context) {
         private const val KEY_VOLUME_KEYS = "volume_keys_enabled"
         private const val KEY_KEEP_SCREEN_ON = "keep_screen_on"
         private const val KEY_IMMERSIVE_READER = "immersive_reader"
+        private const val KEY_BRIGHTNESS_GESTURE = "brightness_gesture"
+        private const val KEY_AUTO_SPREAD_LANDSCAPE = "auto_spread_landscape"
 
         fun normalizeServerUrl(raw: String): String {
             var s = raw.trim()

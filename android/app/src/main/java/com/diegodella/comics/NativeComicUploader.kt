@@ -5,23 +5,17 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import android.webkit.CookieManager
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.BufferedInputStream
-import java.util.concurrent.TimeUnit
 import kotlin.math.min
 
 class NativeComicUploader(
     private val context: Context,
     private val notifications: OfflineNotificationHelper,
 ) {
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .writeTimeout(90, TimeUnit.SECONDS)
-        .readTimeout(90, TimeUnit.SECONDS)
-        .build()
+    private val client get() = HttpClients.uploader
 
     data class UploadResult(
         val success: Boolean,

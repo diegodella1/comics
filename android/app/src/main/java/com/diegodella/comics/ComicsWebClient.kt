@@ -11,11 +11,11 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.ByteArrayInputStream
+import java.io.InputStream
 import java.net.URLDecoder
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.ConcurrentHashMap
 
 class ComicsWebClient(
     private val context: Context,
@@ -28,11 +28,7 @@ class ComicsWebClient(
     private val onMainFrameError: (String) -> Unit,
 ) : WebViewClient() {
 
-    private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .build()
+    private val httpClient get() = HttpClients.shared
 
     private val pageRegex = Regex("^/api/comics/([^/]+)/pages/(\\d+)$")
 
@@ -51,6 +47,9 @@ class ComicsWebClient(
         "/icons/icon-maskable-512.png",
         "/icons/apple-touch-icon.png",
     )
+
+    // Avoid re-caching the same shell asset repeatedly within a single app session
+    private val cachedShellThisSession = ConcurrentHashMap.newKeySet<String>()
 
     fun isNetworkOnline(): Boolean {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -78,15 +77,16 @@ class ComicsWebClient(
         else -> -1
     }
 
-    private fun buildResponse(
-        bytes: ByteArray,
+    private fun buildStreamResponse(
+        stream: InputStream,
         mimeType: String,
         extraHeaders: Map<String, String> = emptyMap(),
     ): WebResourceResponse {
-        val encoding = if (mimeType.startsWith("text/") ||
-            mimeType.contains("javascript") ||
-            mimeType.contains("json") ||
-            mimeType.contains("svg")
+        val cleanMime = mimeType.substringBefore(';').trim().ifEmpty { "application/octet-stream" }
+        val encoding = if (cleanMime.startsWith("text/") ||
+            cleanMime.contains("javascript") ||
+            cleanMime.contains("json") ||
+            cleanMime.contains("svg")
         ) "UTF-8" else null
 
         val headers = HashMap<String, String>()
@@ -94,15 +94,14 @@ class ComicsWebClient(
         headers["X-Comics-Android-Source"] = "offline-store"
         headers.putAll(extraHeaders)
 
-        return WebResourceResponse(
-            mimeType.substringBefore(';').trim().ifEmpty { "application/octet-stream" },
-            encoding,
-            200,
-            "OK",
-            headers,
-            ByteArrayInputStream(bytes),
-        )
+        return WebResourceResponse(cleanMime, encoding, 200, "OK", headers, stream)
     }
+
+    private fun buildBytesResponse(
+        bytes: ByteArray,
+        mimeType: String,
+        extraHeaders: Map<String, String> = emptyMap(),
+    ): WebResourceResponse = buildStreamResponse(ByteArrayInputStream(bytes), mimeType, extraHeaders)
 
     private fun fetchViaOkHttp(url: String): Pair<ByteArray, String>? {
         val reqBuilder = Request.Builder()
@@ -128,11 +127,18 @@ class ComicsWebClient(
     fun interceptRequest(request: WebResourceRequest): WebResourceResponse? {
         if (!request.method.equals("GET", ignoreCase = true)) return null
         val uri = request.url ?: return null
+        val offlineActive = isForcedOffline() || !isNetworkOnline()
+
+        // Short-circuit external Google Fonts immediately when offline so splash & first paint never stall
+        val host = uri.host?.lowercase().orEmpty()
+        if (offlineActive && (host == "fonts.googleapis.com" || host == "fonts.gstatic.com")) {
+            return buildBytesResponse(ByteArray(0), "text/css")
+        }
+
         val origin = currentOrigin()
         if (!isSameOrigin(uri, origin)) return null
 
         val path = uri.path ?: "/"
-        val offlineActive = isForcedOffline() || !isNetworkOnline()
 
         // 1. Comic page requests: /api/comics/:id/pages/:n
         val pageMatch = pageRegex.matchEntire(path)
@@ -146,12 +152,12 @@ class ComicsWebClient(
             val isOfflineDownload = uri.getQueryParameter("priority") == "low"
             val isBust = uri.getQueryParameter("r") != null
 
-            // Serve instantly from persistent Android offline storage if available
+            // Zero-copy stream from persistent Android offline storage if available
             if (!isBust) {
-                val cached = offlineStore.getOfflinePage(origin, comicId, pageIndex)
+                val cached = offlineStore.getOfflinePageStream(origin, comicId, pageIndex)
                 if (cached != null) {
-                    return buildResponse(
-                        cached.bytes,
+                    return buildStreamResponse(
+                        cached.stream,
                         cached.mimeType,
                         mapOf("Cache-Control" to "public, max-age=31536000, immutable"),
                     )
@@ -163,7 +169,7 @@ class ComicsWebClient(
                 val fetched = fetchViaOkHttp(uri.toString())
                 if (fetched != null) {
                     offlineStore.saveOfflinePage(origin, comicId, pageIndex, fetched.first, fetched.second)
-                    return buildResponse(
+                    return buildBytesResponse(
                         fetched.first,
                         fetched.second,
                         mapOf("Cache-Control" to "public, max-age=31536000, immutable"),
@@ -174,12 +180,12 @@ class ComicsWebClient(
             return null
         }
 
-        // 2. Comic covers: /covers/*
+        // 2. Comic covers: /covers/* (RAM LRU -> Disk -> Network + async disk write)
         if (path.startsWith("/covers/")) {
-            val cachedCover = offlineStore.getOfflineCover(origin, path)
+            val cachedCover = offlineStore.getOfflineCoverStream(origin, path)
             if (cachedCover != null) {
-                return buildResponse(
-                    cachedCover.bytes,
+                return buildStreamResponse(
+                    cachedCover.stream,
                     cachedCover.mimeType,
                     mapOf("Cache-Control" to "public, max-age=604800"),
                 )
@@ -188,9 +194,13 @@ class ComicsWebClient(
                 val fetched = fetchViaOkHttp(uri.toString())
                 if (fetched != null) {
                     if (fetched.first.size <= 1_500_000) {
-                        offlineStore.saveOfflineCover(origin, path, fetched.first, fetched.second)
+                        offlineStore.saveOfflineCoverAsync(origin, path, fetched.first, fetched.second)
                     }
-                    return buildResponse(fetched.first, fetched.second)
+                    return buildBytesResponse(
+                        fetched.first,
+                        fetched.second,
+                        mapOf("Cache-Control" to "public, max-age=604800"),
+                    )
                 }
             }
             return null
@@ -200,20 +210,31 @@ class ComicsWebClient(
         if (offlineActive) {
             if (path == "/api/comics") {
                 val json = """{"offline":true,"comics":[]}""".toByteArray(Charsets.UTF_8)
-                return buildResponse(json, "application/json")
+                return buildBytesResponse(json, "application/json")
             }
             if (path == "/api/config") {
                 val json = "{}".toByteArray(Charsets.UTF_8)
-                return buildResponse(json, "application/json")
+                return buildBytesResponse(json, "application/json")
             }
         }
 
-        // 4. App Shell assets: cache when online (if missing) or serve locally when offline
+        // 4. App Shell assets: serve locally when offline, or silently refresh live shell copy once per session
         if (path in shellPaths) {
             if (offlineActive) {
-                val asset = offlineStore.getShellAsset(origin, path)
+                val asset = offlineStore.getShellAssetStream(origin, path)
                 if (asset != null) {
-                    return buildResponse(asset.bytes, asset.mimeType)
+                    return buildStreamResponse(asset.stream, asset.mimeType)
+                }
+            } else {
+                val sessionKey = "$origin|$path"
+                if (cachedShellThisSession.add(sessionKey)) {
+                    val fetched = fetchViaOkHttp(uri.toString())
+                    if (fetched != null) {
+                        offlineStore.saveShellAssetAsync(origin, path, fetched.first, fetched.second)
+                        return buildBytesResponse(fetched.first, fetched.second)
+                    } else {
+                        cachedShellThisSession.remove(sessionKey)
+                    }
                 }
             }
         }
